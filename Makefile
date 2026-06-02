@@ -74,9 +74,9 @@ OBJEXT := .o
 COBJS := $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
 CPPOBJS := $(CPP_SRCS:$(SRC_DIR)/%.cpp=$(BUILD_DIR)/%.o)
 OBJS := $(COBJS) $(CPPOBJS)
-CFLAGS ?= -std=c23 -O2 -g -Wall -Wpedantic -Wshadow -Wformat=2 -Wundef \
+CFLAGS ?= -std=c23 -O3 -g -Wall -Wpedantic -Wshadow -Wformat=2 -Wundef \
 	-Wconversion -Wsign-conversion
-CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wpedantic -Wshadow -Wformat=2 -Wundef \
+CXXFLAGS ?= -std=c++17 -O3 -g -Wall -Wpedantic -Wshadow -Wformat=2 -Wundef \
 	-Wconversion -Wsign-conversion
 LDFLAGS ?=
 LDLIBS ?=
