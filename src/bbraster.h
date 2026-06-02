@@ -12,7 +12,6 @@ extern "C" {
 #define BBR_ENABLE_VALIDATION 0
 #endif
 
-/* Per-triangle stage timers are sampled; keep off in normal runs (QPC per tri is very costly). */
 #ifndef BBR_ENABLE_STAGE_TIMING
 #define BBR_ENABLE_STAGE_TIMING 1
 #endif
