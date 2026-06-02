@@ -1,111 +1,27 @@
 #include "mesh_cull_internal.h"
-#include "mesh_culler_simd_common.h"
+#include "bbr_simd_internal.h"
+#include "bbr_simd_internal_common.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__GNUC__) || defined(__clang__)
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
-#include <cpuid.h>
-#define BBR_MESH_CULL_CPUID 1
-#endif
-#endif
+void mesh_culler_runtime_init(void) {
+    bbr_simd_runtime_init();
+}
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#define BBR_MESH_CULL_X86 1
-#else
-#define BBR_MESH_CULL_X86 0
-#endif
-
-static MeshCullCollectFn g_mesh_cull_collect = mesh_cull_collect_scalar;
-static MeshCullSimdLevel g_mesh_cull_simd_level = MESH_CULL_SIMD_SCALAR;
-static bool g_mesh_cull_runtime_initialized = false;
-
-#if BBR_MESH_CULL_X86
-
-typedef struct MeshCullCpuFeatures {
-    bool sse2;
-    bool avx;
-} MeshCullCpuFeatures;
-
-static void mesh_cull_cpuid_leaf(u32 leaf, u32 *eax, u32 *ebx, u32 *ecx, u32 *edx) {
-#if defined(_MSC_VER)
-    int regs[4] = {0};
-    __cpuidex(regs, (int)leaf, 0);
-    *eax = (u32)regs[0];
-    *ebx = (u32)regs[1];
-    *ecx = (u32)regs[2];
-    *edx = (u32)regs[3];
-#elif defined(BBR_MESH_CULL_CPUID)
-    unsigned int a = 0u;
-    unsigned int b = 0u;
-    unsigned int c = 0u;
-    unsigned int d = 0u;
-    if (!__get_cpuid(leaf, &a, &b, &c, &d)) {
-        a = 0u;
-        b = 0u;
-        c = 0u;
-        d = 0u;
+const char *mesh_culler_simd_level_name(void) {
+    switch (bbr_simd_level()) {
+    case BBR_SIMD_AVX512:
+    case BBR_SIMD_AVX2:
+    case BBR_SIMD_AVX:
+        return "avx";
+    case BBR_SIMD_SSE2:
+        return "sse2";
+    default:
+        return "scalar";
     }
-    *eax = a;
-    *ebx = b;
-    *ecx = c;
-    *edx = d;
-#else
-    *eax = 0u;
-    *ebx = 0u;
-    *ecx = 0u;
-    *edx = 0u;
-    BBR_UNUSED(leaf);
-#endif
 }
-
-static u32 mesh_cull_read_xcr0(void) {
-#if defined(_MSC_VER)
-    return (u32)_xgetbv(0);
-#elif defined(__GNUC__) || defined(__clang__)
-    u32 eax = 0u;
-    u32 edx = 0u;
-#if defined(__i386__) && defined(__GNUC__) && !defined(__clang__)
-    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0) :);
-#else
-    eax = (u32)__builtin_ia32_xgetbv(0);
-    edx = 0u;
-#endif
-    BBR_UNUSED(edx);
-    return eax;
-#else
-    return 0u;
-#endif
-}
-
-static bool mesh_cull_os_supports_avx(void) {
-    return (mesh_cull_read_xcr0() & 0x6u) == 0x6u;
-}
-
-static void mesh_cull_cpu_detect_simd(MeshCullCpuFeatures *out) {
-    memset(out, 0, sizeof(*out));
-
-    u32 max_leaf = 0u;
-    u32 eax = 0u;
-    u32 ebx = 0u;
-    u32 ecx = 0u;
-    u32 edx = 0u;
-    mesh_cull_cpuid_leaf(0u, &max_leaf, &ebx, &ecx, &edx);
-    if (max_leaf < 1u) {
-        return;
-    }
-
-    mesh_cull_cpuid_leaf(1u, &eax, &ebx, &ecx, &edx);
-    out->sse2 = (edx & (1u << 26)) != 0u;
-    const bool cpu_avx = (ecx & (1u << 28)) != 0u;
-    out->avx = cpu_avx && mesh_cull_os_supports_avx();
-}
-
-#endif /* BBR_MESH_CULL_X86 */
 
 void mesh_cull_frame_ctx_from_view(const MeshCullView *view, MeshCullFrameCtx *out) {
     out->cam_x = view->cam_x;
@@ -137,64 +53,6 @@ void mesh_cull_instance_ctx_from_instance(const MeshCullInstance *instance, Mesh
     out->sy = sinf(instance->yaw);
     out->cx = cosf(instance->pitch);
     out->sx = sinf(instance->pitch);
-}
-
-MeshCullCollectFn mesh_cull_collect_fn(void) {
-    return g_mesh_cull_collect;
-}
-
-MeshCullSimdLevel mesh_cull_simd_level(void) {
-    return g_mesh_cull_simd_level;
-}
-
-const char *mesh_culler_simd_level_name(void) {
-    switch (g_mesh_cull_simd_level) {
-    case MESH_CULL_SIMD_AVX:
-        return "avx";
-    case MESH_CULL_SIMD_SSE2:
-        return "sse2";
-    default:
-        return "scalar";
-    }
-}
-
-void mesh_cull_runtime_init(void) {
-    if (g_mesh_cull_runtime_initialized) {
-        return;
-    }
-    g_mesh_cull_runtime_initialized = true;
-
-    g_mesh_cull_collect = mesh_cull_collect_scalar;
-    g_mesh_cull_simd_level = MESH_CULL_SIMD_SCALAR;
-
-#if BBR_MESH_CULL_X86
-    MeshCullCpuFeatures features;
-    mesh_cull_cpu_detect_simd(&features);
-
-#if defined(BBR_MESH_CULL_HAVE_SSE2)
-#if defined(__x86_64__) || defined(_M_X64)
-    /* SSE2 is baseline on x64; still probe for wider SIMD. */
-    g_mesh_cull_collect = mesh_cull_collect_sse2;
-    g_mesh_cull_simd_level = MESH_CULL_SIMD_SSE2;
-#else
-    if (features.sse2) {
-        g_mesh_cull_collect = mesh_cull_collect_sse2;
-        g_mesh_cull_simd_level = MESH_CULL_SIMD_SSE2;
-    }
-#endif
-#endif
-
-#if defined(BBR_MESH_CULL_HAVE_AVX)
-    if (features.avx) {
-        g_mesh_cull_collect = mesh_cull_collect_avx;
-        g_mesh_cull_simd_level = MESH_CULL_SIMD_AVX;
-    }
-#endif
-#endif /* BBR_MESH_CULL_X86 */
-}
-
-void mesh_culler_runtime_init(void) {
-    mesh_cull_runtime_init();
 }
 
 static f32 mesh_cull_node_near_depth(const MeshCullFrameCtx *frame,
@@ -680,7 +538,7 @@ bool mesh_culler_build(MeshCuller **out_culler, const MeshCullBuildDesc *desc) {
         return false;
     }
 
-    mesh_cull_runtime_init();
+    mesh_culler_runtime_init();
 
     const u32 cluster_tris = (desc->cluster_triangle_count == 0u) ? 128u : desc->cluster_triangle_count;
     const u32 cluster_indices = cluster_tris * 3u;

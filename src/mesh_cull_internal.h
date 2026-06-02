@@ -53,12 +53,6 @@ struct MeshCuller {
     s32 root_node;
 };
 
-typedef enum MeshCullSimdLevel {
-    MESH_CULL_SIMD_SCALAR = 0,
-    MESH_CULL_SIMD_SSE2,
-    MESH_CULL_SIMD_AVX,
-} MeshCullSimdLevel;
-
 typedef struct MeshCullCollectState {
     u32 *out_indices;
     u32 out_capacity;
@@ -112,10 +106,6 @@ bool mesh_cull_collect_with_leaf(const MeshCuller *culler,
                                  u32 *out_index_count,
                                  MeshCullResult *out_result);
 
-void mesh_cull_runtime_init(void);
-MeshCullCollectFn mesh_cull_collect_fn(void);
-MeshCullSimdLevel mesh_cull_simd_level(void);
-
 bool mesh_cull_collect_scalar(const MeshCuller *culler,
                               const MeshCullFrameCtx *frame,
                               const MeshCullInstanceCtx *instance,
@@ -123,25 +113,5 @@ bool mesh_cull_collect_scalar(const MeshCuller *culler,
                               u32 out_capacity,
                               u32 *out_index_count,
                               MeshCullResult *out_result);
-
-#if defined(BBR_MESH_CULL_HAVE_SSE2)
-bool mesh_cull_collect_sse2(const MeshCuller *culler,
-                            const MeshCullFrameCtx *frame,
-                            const MeshCullInstanceCtx *instance,
-                            u32 *out_indices,
-                            u32 out_capacity,
-                            u32 *out_index_count,
-                            MeshCullResult *out_result);
-#endif
-
-#if defined(BBR_MESH_CULL_HAVE_AVX)
-bool mesh_cull_collect_avx(const MeshCuller *culler,
-                           const MeshCullFrameCtx *frame,
-                           const MeshCullInstanceCtx *instance,
-                           u32 *out_indices,
-                           u32 out_capacity,
-                           u32 *out_index_count,
-                           MeshCullResult *out_result);
-#endif
 
 #endif

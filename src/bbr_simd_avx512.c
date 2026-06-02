@@ -1,13 +1,13 @@
-#include "bbr_transform_internal.h"
-#include "bbr_transform_simd_common.h"
+#include "bbr_simd_internal.h"
+#include "bbr_simd_internal_common.h"
 
 #include <immintrin.h>
 
 void bbr_transform_tris_avx512(const BBR_CameraTransform *xf,
-                                 const BBR_ModelSpaceVertex *verts,
-                                 const u32 *indices,
-                                 u32 triangle_count,
-                                 BBR_CameraVertex *out_vertices) {
+                               const BBR_ModelSpaceVertex *verts,
+                               const u32 *indices,
+                               u32 triangle_count,
+                               BBR_CameraVertex *out_vertices) {
     const u32 vertex_count = triangle_count * 3u;
 
     const __m512 off_x = _mm512_set1_ps(xf->offset_x);

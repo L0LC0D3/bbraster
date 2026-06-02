@@ -4,7 +4,7 @@
 #include "bbraster.h"
 #include "model_loader.h"
 #include "mesh_culler.h"
-#include "bbr_transform_internal.h"
+#include "bbr_simd_internal.h"
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -419,9 +419,9 @@ int main(int argc, char **argv) {
     }
 
     /* Camera state in world space. */
-    f32 cam_x = 2.0f;
+    f32 cam_x = 0.0f;
     f32 cam_y = 0.0f;
-    f32 cam_z = -2.0f;
+    f32 cam_z = 16.0f;
     f64 cam_yaw = 0.0;
     f64 cam_pitch = 0.0;
 

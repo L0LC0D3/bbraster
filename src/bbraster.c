@@ -1,6 +1,7 @@
 #include "bbraster.h"
 #include "bbr_camera.h"
 #include "bbr_transform_internal.h"
+#include "bbr_simd_internal.h"
 
 #if BBR_ENABLE_STAGE_TIMING
 #include "helpers.h"

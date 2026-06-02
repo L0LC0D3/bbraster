@@ -40,68 +40,26 @@ typedef void (*BBR_TransformTrianglesFn)(const BBR_CameraTransform *xf,
                                          u32 triangle_count,
                                          BBR_CameraVertex *out_vertices);
 
-typedef enum BBR_TransformSimdLevel {
-    BBR_TRANSFORM_SIMD_SCALAR = 0,
-    BBR_TRANSFORM_SIMD_SSE2,
-    BBR_TRANSFORM_SIMD_AVX,
-    BBR_TRANSFORM_SIMD_AVX2,
-    BBR_TRANSFORM_SIMD_AVX512,
-} BBR_TransformSimdLevel;
-
-void bbr_transform_runtime_init(void);
-BBR_TransformTrianglesFn bbr_transform_triangles_fn(void);
-BBR_TransformSimdLevel bbr_transform_simd_level(void);
-const char *bbr_transform_simd_level_name(void);
-
 void bbr_camera_transform_build(BBR_CameraTransform *out,
-                                  f32 translation_x,
-                                  f32 translation_y,
-                                  f32 translation_z,
-                                  f32 cam_x,
-                                  f32 cam_y,
-                                  f32 cam_z,
-                                  f32 right_x,
-                                  f32 right_z,
-                                  f32 up_x,
-                                  f32 up_y,
-                                  f32 up_z,
-                                  f32 fwd_x,
-                                  f32 fwd_y,
-                                  f32 fwd_z);
+                                f32 translation_x,
+                                f32 translation_y,
+                                f32 translation_z,
+                                f32 cam_x,
+                                f32 cam_y,
+                                f32 cam_z,
+                                f32 right_x,
+                                f32 right_z,
+                                f32 up_x,
+                                f32 up_y,
+                                f32 up_z,
+                                f32 fwd_x,
+                                f32 fwd_y,
+                                f32 fwd_z);
 
 void bbr_transform_tris_scalar(const BBR_CameraTransform *xf,
                                const BBR_ModelSpaceVertex *verts,
                                const u32 *indices,
                                u32 triangle_count,
                                BBR_CameraVertex *out_vertices);
-
-#if defined(BBR_TRANSFORM_HAVE_SSE2)
-void bbr_transform_tris_sse2(const BBR_CameraTransform *xf,
-                             const BBR_ModelSpaceVertex *verts,
-                             const u32 *indices,
-                             u32 triangle_count,
-                             BBR_CameraVertex *out_vertices);
-#endif
-
-#if defined(BBR_TRANSFORM_HAVE_AVX)
-void bbr_transform_tris_avx(const BBR_CameraTransform *xf,
-                             const BBR_ModelSpaceVertex *verts,
-                             const u32 *indices,
-                             u32 triangle_count,
-                             BBR_CameraVertex *out_vertices);
-void bbr_transform_tris_avx2(const BBR_CameraTransform *xf,
-                             const BBR_ModelSpaceVertex *verts,
-                             const u32 *indices,
-                             u32 triangle_count,
-                             BBR_CameraVertex *out_vertices);
-#endif
-
-#if defined(BBR_TRANSFORM_HAVE_AVX512)
-void bbr_transform_tris_avx512(const BBR_CameraTransform *xf,
-                               const BBR_ModelSpaceVertex *verts,
-                               const u32 *indices,
-                               u32 triangle_count,
-                               BBR_CameraVertex *out_vertices);
-#endif
 
 #endif

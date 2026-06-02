@@ -19,8 +19,7 @@ TARGET := $(BIN_DIR)/$(TARGET_BASE)$(EXEEXT)
 # Platform sources are selected by suffix:
 #   *_win32.c on Windows, *_unix.c on Linux, *_osx.c on macOS.
 GENERIC_SRCS := $(filter-out %_win32.c %_unix.c %_osx.c \
-	%/bbr_transform_sse2.c %/bbr_transform_avx.c %/bbr_transform_avx512.c \
-	%/mesh_culler_simd_sse2.c %/mesh_culler_simd_avx.c,$(wildcard $(SRC_DIR)/*.c))
+	%/bbr_simd_sse2.c %/bbr_simd_avx.c %/bbr_simd_avx512.c,$(wildcard $(SRC_DIR)/*.c))
 CPP_SRCS := $(wildcard $(SRC_DIR)/*.cpp)
 WIN32_SRCS := $(wildcard $(SRC_DIR)/*_win32.c)
 UNIX_SRCS := $(wildcard $(SRC_DIR)/*_unix.c)
@@ -123,15 +122,11 @@ BBR_HOST_TRIPLET := $(strip $(shell "$(CC)" -dumpmachine 2>/dev/null))
 BBR_HOST_IS_X86 := $(filter x86_64_amd64_i686_i386,$(subst -,_,$(BBR_HOST_TRIPLET)))
 endif
 ifneq ($(BBR_HOST_IS_X86),)
-TRANSFORM_SSE2_OBJ := $(BUILD_DIR)/bbr_transform_sse2$(OBJEXT)
-TRANSFORM_AVX_OBJ := $(BUILD_DIR)/bbr_transform_avx$(OBJEXT)
-TRANSFORM_AVX512_OBJ := $(BUILD_DIR)/bbr_transform_avx512$(OBJEXT)
-MESH_CULL_SSE2_OBJ := $(BUILD_DIR)/mesh_culler_simd_sse2$(OBJEXT)
-MESH_CULL_AVX_OBJ := $(BUILD_DIR)/mesh_culler_simd_avx$(OBJEXT)
-OBJS += $(TRANSFORM_SSE2_OBJ) $(TRANSFORM_AVX_OBJ) $(TRANSFORM_AVX512_OBJ) \
-	$(MESH_CULL_SSE2_OBJ) $(MESH_CULL_AVX_OBJ)
-CPPFLAGS += -DBBR_TRANSFORM_HAVE_SSE2=1 -DBBR_TRANSFORM_HAVE_AVX=1 -DBBR_TRANSFORM_HAVE_AVX512=1 \
-	-DBBR_MESH_CULL_HAVE_SSE2=1 -DBBR_MESH_CULL_HAVE_AVX=1
+SIMD_SSE2_OBJ := $(BUILD_DIR)/bbr_simd_sse2$(OBJEXT)
+SIMD_AVX_OBJ := $(BUILD_DIR)/bbr_simd_avx$(OBJEXT)
+SIMD_AVX512_OBJ := $(BUILD_DIR)/bbr_simd_avx512$(OBJEXT)
+OBJS += $(SIMD_SSE2_OBJ) $(SIMD_AVX_OBJ) $(SIMD_AVX512_OBJ)
+CPPFLAGS += -DBBR_SIMD_HAVE_SSE2=1 -DBBR_SIMD_HAVE_AVX=1 -DBBR_SIMD_HAVE_AVX512=1
 endif
 
 .PHONY: all help clean distclean run
@@ -163,27 +158,19 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
 ifeq ($(BBR_HOST_IS_X86),)
 else
 ifneq ($(CC_IS_MSVC_LIKE),)
-$(BUILD_DIR)/bbr_transform_sse2$(OBJEXT): $(SRC_DIR)/bbr_transform_sse2.c | $(BUILD_DIR)
+$(BUILD_DIR)/bbr_simd_sse2$(OBJEXT): $(SRC_DIR)/bbr_simd_sse2.c | $(BUILD_DIR)
 	"$(CC)" $(CPPFLAGS) $(CFLAGS) /arch:SSE2 /c "$<" /Fo"$@"
-$(BUILD_DIR)/bbr_transform_avx$(OBJEXT): $(SRC_DIR)/bbr_transform_avx.c | $(BUILD_DIR)
+$(BUILD_DIR)/bbr_simd_avx$(OBJEXT): $(SRC_DIR)/bbr_simd_avx.c | $(BUILD_DIR)
 	"$(CC)" $(CPPFLAGS) $(CFLAGS) /arch:AVX /c "$<" /Fo"$@"
-$(BUILD_DIR)/bbr_transform_avx512$(OBJEXT): $(SRC_DIR)/bbr_transform_avx512.c | $(BUILD_DIR)
+$(BUILD_DIR)/bbr_simd_avx512$(OBJEXT): $(SRC_DIR)/bbr_simd_avx512.c | $(BUILD_DIR)
 	"$(CC)" $(CPPFLAGS) $(CFLAGS) /arch:AVX512 /c "$<" /Fo"$@"
-$(BUILD_DIR)/mesh_culler_simd_sse2$(OBJEXT): $(SRC_DIR)/mesh_culler_simd_sse2.c | $(BUILD_DIR)
-	"$(CC)" $(CPPFLAGS) $(CFLAGS) /arch:SSE2 /c "$<" /Fo"$@"
-$(BUILD_DIR)/mesh_culler_simd_avx$(OBJEXT): $(SRC_DIR)/mesh_culler_simd_avx.c | $(BUILD_DIR)
-	"$(CC)" $(CPPFLAGS) $(CFLAGS) /arch:AVX /c "$<" /Fo"$@"
 else
-$(BUILD_DIR)/bbr_transform_sse2.o: $(SRC_DIR)/bbr_transform_sse2.c | $(BUILD_DIR)
+$(BUILD_DIR)/bbr_simd_sse2.o: $(SRC_DIR)/bbr_simd_sse2.c | $(BUILD_DIR)
 	"$(CC)" $(CPPFLAGS) $(CFLAGS) -msse2 -c -o "$@" "$<"
-$(BUILD_DIR)/bbr_transform_avx.o: $(SRC_DIR)/bbr_transform_avx.c | $(BUILD_DIR)
+$(BUILD_DIR)/bbr_simd_avx.o: $(SRC_DIR)/bbr_simd_avx.c | $(BUILD_DIR)
 	"$(CC)" $(CPPFLAGS) $(CFLAGS) -mavx -c -o "$@" "$<"
-$(BUILD_DIR)/bbr_transform_avx512.o: $(SRC_DIR)/bbr_transform_avx512.c | $(BUILD_DIR)
+$(BUILD_DIR)/bbr_simd_avx512.o: $(SRC_DIR)/bbr_simd_avx512.c | $(BUILD_DIR)
 	"$(CC)" $(CPPFLAGS) $(CFLAGS) -mavx512f -c -o "$@" "$<"
-$(BUILD_DIR)/mesh_culler_simd_sse2.o: $(SRC_DIR)/mesh_culler_simd_sse2.c | $(BUILD_DIR)
-	"$(CC)" $(CPPFLAGS) $(CFLAGS) -msse2 -c -o "$@" "$<"
-$(BUILD_DIR)/mesh_culler_simd_avx.o: $(SRC_DIR)/mesh_culler_simd_avx.c | $(BUILD_DIR)
-	"$(CC)" $(CPPFLAGS) $(CFLAGS) -mavx -c -o "$@" "$<"
 endif
 endif
 
