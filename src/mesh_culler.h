@@ -1,0 +1,71 @@
+#ifndef BBR_MESH_CULLER_H
+#define BBR_MESH_CULLER_H
+
+#include "bbraster.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+typedef struct MeshCullBuildDesc {
+    const BBR_Vertex3D *vertices;
+    u32 vertex_count;
+    const u32 *indices_u32;
+    u32 index_count;
+    u32 cluster_triangle_count;
+} MeshCullBuildDesc;
+
+typedef struct MeshCullView {
+    f32 cam_x;
+    f32 cam_y;
+    f32 cam_z;
+    f32 near_plane;
+    f32 far_plane;
+    f32 tan_half_x;
+    f32 tan_half_y;
+    f32 x_plane_scale;
+    f32 y_plane_scale;
+    f32 fwd_x;
+    f32 fwd_y;
+    f32 fwd_z;
+    f32 right_x;
+    f32 right_z;
+    f32 up_x;
+    f32 up_y;
+    f32 up_z;
+} MeshCullView;
+
+typedef struct MeshCullInstance {
+    f32 tx;
+    f32 ty;
+    f32 tz;
+    f32 scale;
+    f32 yaw;
+    f32 pitch;
+} MeshCullInstance;
+
+typedef struct MeshCullResult {
+    u32 tested_nodes;
+    u32 tested_clusters;
+    u32 visible_clusters;
+    u32 visible_triangles;
+} MeshCullResult;
+
+typedef struct MeshCuller MeshCuller;
+
+bool mesh_culler_build(MeshCuller **out_culler, const MeshCullBuildDesc *desc);
+void mesh_culler_destroy(MeshCuller *culler);
+
+bool mesh_culler_collect_visible_indices(const MeshCuller *culler,
+                                         const MeshCullView *view,
+                                         const MeshCullInstance *instance,
+                                         u32 *out_indices,
+                                         u32 out_capacity,
+                                         u32 *out_index_count,
+                                         MeshCullResult *out_result);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif

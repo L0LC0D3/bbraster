@@ -46,6 +46,8 @@ struct Window {
     DebugTextEntry debug_text_entries[WINDOW_DEBUG_TEXT_CAPACITY];
     u32 debug_text_count;
     HFONT debug_font;
+    bool cursor_locked;
+    bool cursor_hidden;
 };
 
 static const wchar_t *window_class_name(void);
@@ -58,6 +60,9 @@ static bool poll_messages(Window *window);
 static bool utf8_to_wide(const char *src, wchar_t *dst, int dst_count);
 static bool ensure_backbuffer(Window *window, s32 width, s32 height);
 static COLORREF colorref_from_rgb(u32 color_rgb);
+static void cursor_hide(Window *window);
+static void cursor_show(Window *window);
+static bool cursor_clip_to_client(Window *window);
 
 static const wchar_t *window_class_name(void) {
     return L"bbraster_window_class";
@@ -95,6 +100,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             event.data.resize.width = (s32)(u16)LOWORD(lparam);
             event.data.resize.height = (s32)(u16)HIWORD(lparam);
             push_event(window, &event);
+            if (window->cursor_locked) {
+                (void)cursor_clip_to_client(window);
+            }
+            return 0;
+        }
+        case WM_MOVE:
+        case WM_MOVING:
+        case WM_SETFOCUS: {
+            if (window->cursor_locked) {
+                (void)cursor_clip_to_client(window);
+            }
             return 0;
         }
         case WM_KEYDOWN:
@@ -223,6 +239,10 @@ static KeyCode map_key_code(WPARAM key) {
         return KEY_S;
     case 'W':
         return KEY_W;
+    case 'Q':
+        return KEY_Q;
+    case 'E':
+        return KEY_E;
     case '0':
         return KEY_0;
     case '1':
@@ -378,6 +398,44 @@ static COLORREF colorref_from_rgb(u32 color_rgb) {
     return RGB(r, g, b);
 }
 
+static void cursor_hide(Window *window) {
+    if (window == NULL || window->cursor_hidden) {
+        return;
+    }
+    while (ShowCursor(FALSE) >= 0) {
+    }
+    window->cursor_hidden = true;
+}
+
+static void cursor_show(Window *window) {
+    if (window == NULL || !window->cursor_hidden) {
+        return;
+    }
+    while (ShowCursor(TRUE) < 0) {
+    }
+    window->cursor_hidden = false;
+}
+
+static bool cursor_clip_to_client(Window *window) {
+    if (window == NULL || window->hwnd == NULL) {
+        return false;
+    }
+    RECT rect = {0};
+    if (GetClientRect(window->hwnd, &rect) == 0) {
+        return false;
+    }
+    POINT p0 = {rect.left, rect.top};
+    POINT p1 = {rect.right, rect.bottom};
+    if (ClientToScreen(window->hwnd, &p0) == 0 || ClientToScreen(window->hwnd, &p1) == 0) {
+        return false;
+    }
+    rect.left = p0.x;
+    rect.top = p0.y;
+    rect.right = p1.x;
+    rect.bottom = p1.y;
+    return ClipCursor(&rect) != 0;
+}
+
 bool window_create(Window **out_window, const WindowDesc *desc) {
     if (out_window == NULL || desc == NULL || desc->width <= 0 || desc->height <= 0) {
         return false;
@@ -431,7 +489,7 @@ bool window_create(Window **out_window, const WindowDesc *desc) {
         return false;
     }
 
-    window->debug_font = CreateFontW(-16,
+    window->debug_font = CreateFontW(-WINDOW_DEBUG_FONT_HEIGHT,
                                      0,
                                      0,
                                      0,
@@ -454,6 +512,7 @@ void window_destroy(Window *window) {
     if (window == NULL) {
         return;
     }
+    (void)window_set_cursor_lock(window, false);
 
     if (window->hwnd != NULL) {
         if (window->window_dc != NULL) {
@@ -546,6 +605,9 @@ bool window_backbuffer_present(Window *window) {
     if (window->window_dc == NULL) {
         return false;
     }
+    if (window->cursor_locked) {
+        (void)cursor_clip_to_client(window);
+    }
 
     if (window->debug_text_count > 0u) {
         const int old_bk_mode = SetBkMode(window->backbuffer_dc, TRANSPARENT);
@@ -583,6 +645,129 @@ bool window_backbuffer_present(Window *window) {
                            0,
                            SRCCOPY);
     return ok != 0;
+}
+
+bool window_present_canvas(Window *window, const u8 *pixels, s32 width, s32 height, s32 pitch_bytes) {
+    if (window == NULL || window->hwnd == NULL || pixels == NULL || width <= 0 || height <= 0 || pitch_bytes <= 0) {
+        return false;
+    }
+    if (window->window_dc == NULL) {
+        return false;
+    }
+    if (window->cursor_locked) {
+        (void)cursor_clip_to_client(window);
+    }
+
+    RECT rect = {0};
+    if (GetClientRect(window->hwnd, &rect) == 0) {
+        return false;
+    }
+    const s32 dst_w = (s32)(rect.right - rect.left);
+    const s32 dst_h = (s32)(rect.bottom - rect.top);
+    if (dst_w <= 0 || dst_h <= 0) {
+        return false;
+    }
+    if (pitch_bytes < width * (s32)sizeof(u32)) {
+        return false;
+    }
+
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    SetStretchBltMode(window->window_dc, COLORONCOLOR);
+    const int copied = StretchDIBits(window->window_dc,
+                                     0,
+                                     0,
+                                     dst_w,
+                                     dst_h,
+                                     0,
+                                     0,
+                                     width,
+                                     height,
+                                     pixels,
+                                     &bmi,
+                                     DIB_RGB_COLORS,
+                                     SRCCOPY);
+    if (copied == 0 || copied == GDI_ERROR) {
+        return false;
+    }
+
+    if (window->debug_text_count > 0u) {
+        const int old_bk_mode = SetBkMode(window->window_dc, TRANSPARENT);
+        HFONT old_font = NULL;
+        if (window->debug_font != NULL) {
+            old_font = (HFONT)SelectObject(window->window_dc, window->debug_font);
+        }
+        u32 prev_color_rgb = 0u;
+        bool has_prev_color = false;
+        for (u32 i = 0; i < window->debug_text_count; ++i) {
+            const DebugTextEntry *entry = &window->debug_text_entries[i];
+            if (!has_prev_color || prev_color_rgb != entry->color_rgb) {
+                SetTextColor(window->window_dc, colorref_from_rgb(entry->color_rgb));
+                prev_color_rgb = entry->color_rgb;
+                has_prev_color = true;
+            }
+            TextOutA(window->window_dc, entry->x, entry->y, entry->text, entry->text_len);
+        }
+        if (window->debug_font != NULL) {
+            SelectObject(window->window_dc, old_font);
+        }
+        SetBkMode(window->window_dc, old_bk_mode);
+    }
+    window->debug_text_count = 0;
+    return true;
+}
+
+bool window_set_cursor_lock(Window *window, bool locked) {
+    if (window == NULL || window->hwnd == NULL) {
+        return false;
+    }
+    if (window->cursor_locked == locked) {
+        return true;
+    }
+
+    if (locked) {
+        if (!cursor_clip_to_client(window)) {
+            return false;
+        }
+        SetCapture(window->hwnd);
+        cursor_hide(window);
+        window->cursor_locked = true;
+        (void)window_center_cursor(window);
+        return true;
+    }
+
+    const BOOL unclipped = ClipCursor(NULL);
+    ReleaseCapture();
+    cursor_show(window);
+    window->cursor_locked = false;
+    return unclipped != 0;
+}
+
+bool window_is_cursor_locked(const Window *window) {
+    if (window == NULL) {
+        return false;
+    }
+    return window->cursor_locked;
+}
+
+bool window_center_cursor(Window *window) {
+    if (window == NULL || window->hwnd == NULL) {
+        return false;
+    }
+    RECT rect = {0};
+    if (GetClientRect(window->hwnd, &rect) == 0) {
+        return false;
+    }
+    POINT center = {(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+    if (ClientToScreen(window->hwnd, &center) == 0) {
+        return false;
+    }
+    return SetCursorPos(center.x, center.y) != 0;
 }
 
 void window_debug_text_clear(Window *window) {
@@ -656,6 +841,31 @@ bool window_backbuffer_begin(Window *window, WindowBackbuffer *out_backbuffer) {
 }
 
 bool window_backbuffer_present(Window *window) {
+    BBR_UNUSED(window);
+    return false;
+}
+
+bool window_present_canvas(Window *window, const u8 *pixels, s32 width, s32 height, s32 pitch_bytes) {
+    BBR_UNUSED(window);
+    BBR_UNUSED(pixels);
+    BBR_UNUSED(width);
+    BBR_UNUSED(height);
+    BBR_UNUSED(pitch_bytes);
+    return false;
+}
+
+bool window_set_cursor_lock(Window *window, bool locked) {
+    BBR_UNUSED(window);
+    BBR_UNUSED(locked);
+    return false;
+}
+
+bool window_is_cursor_locked(const Window *window) {
+    BBR_UNUSED(window);
+    return false;
+}
+
+bool window_center_cursor(Window *window) {
     BBR_UNUSED(window);
     return false;
 }

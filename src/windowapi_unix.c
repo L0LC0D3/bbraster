@@ -48,6 +48,9 @@ struct Window {
     u32 queue_write;
     DebugTextEntry debug_text_entries[WINDOW_DEBUG_TEXT_CAPACITY];
     u32 debug_text_count;
+    Font debug_font;
+    bool debug_font_loaded;
+    bool cursor_locked;
 };
 
 static bool push_event(Window *window, const WindowEvent *event);
@@ -97,6 +100,12 @@ static KeyCode map_key_code(KeySym sym) {
     case XK_w:
     case XK_W:
         return KEY_W;
+    case XK_q:
+    case XK_Q:
+        return KEY_Q;
+    case XK_e:
+    case XK_E:
+        return KEY_E;
     case XK_0:
     case XK_KP_0:
         return KEY_0;
@@ -351,6 +360,13 @@ bool window_create(Window **out_window, const WindowDesc *desc) {
     XMapWindow(display, window->xwindow);
     XFlush(display);
 
+    window->debug_font = XLoadFont(display, "6x10");
+    window->debug_font_loaded = (window->debug_font != None);
+    if (!window->debug_font_loaded) {
+        window->debug_font = XLoadFont(display, "fixed");
+        window->debug_font_loaded = (window->debug_font != None);
+    }
+
     *out_window = window;
     return true;
 }
@@ -359,6 +375,7 @@ void window_destroy(Window *window) {
     if (window == NULL) {
         return;
     }
+    (void)window_set_cursor_lock(window, false);
 
     if (window->display != NULL) {
         if (window->present_pixmap != 0) {
@@ -368,6 +385,10 @@ void window_destroy(Window *window) {
         if (window->present_gc != NULL) {
             XFreeGC(window->display, window->present_gc);
             window->present_gc = NULL;
+        }
+        if (window->debug_font_loaded) {
+            XUnloadFont(window->display, window->debug_font);
+            window->debug_font_loaded = false;
         }
         if (window->xwindow != 0) {
             XDestroyWindow(window->display, window->xwindow);
@@ -472,6 +493,9 @@ bool window_backbuffer_present(Window *window) {
               (unsigned int)window->backbuffer_width,
               (unsigned int)window->backbuffer_height);
 
+    if (window->debug_font_loaded) {
+        XSetFont(window->display, gc, window->debug_font);
+    }
     for (u32 i = 0; i < window->debug_text_count; ++i) {
         const DebugTextEntry *entry = &window->debug_text_entries[i];
         const unsigned long color_pixel = x11_color_from_rgb(window, entry->color_rgb);
@@ -497,6 +521,76 @@ bool window_backbuffer_present(Window *window) {
               0,
               0);
 
+    XFlush(window->display);
+    return true;
+}
+
+bool window_present_canvas(Window *window, const u8 *pixels, s32 width, s32 height, s32 pitch_bytes) {
+    if (window == NULL || pixels == NULL || width <= 0 || height <= 0 || pitch_bytes <= 0) {
+        return false;
+    }
+    WindowBackbuffer backbuffer;
+    if (!window_backbuffer_begin(window, &backbuffer)) {
+        return false;
+    }
+
+    for (s32 y = 0; y < backbuffer.height; ++y) {
+        const s32 src_y = (s32)(((s64)y * (s64)height) / (s64)backbuffer.height);
+        u8 *dst_row = backbuffer.pixels + (size_t)y * (size_t)backbuffer.pitch_bytes;
+        u32 *dst = (u32 *)dst_row;
+        const u8 *src_row = pixels + (size_t)src_y * (size_t)pitch_bytes;
+        const u32 *src = (const u32 *)src_row;
+        for (s32 x = 0; x < backbuffer.width; ++x) {
+            const s32 src_x = (s32)(((s64)x * (s64)width) / (s64)backbuffer.width);
+            dst[x] = src[src_x];
+        }
+    }
+    return window_backbuffer_present(window);
+}
+
+bool window_set_cursor_lock(Window *window, bool locked) {
+    if (window == NULL || window->display == NULL || window->xwindow == 0) {
+        return false;
+    }
+    if (window->cursor_locked == locked) {
+        return true;
+    }
+    if (locked) {
+        const int grab = XGrabPointer(window->display,
+                                      window->xwindow,
+                                      True,
+                                      PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
+                                      GrabModeAsync,
+                                      GrabModeAsync,
+                                      window->xwindow,
+                                      None,
+                                      CurrentTime);
+        if (grab != GrabSuccess) {
+            return false;
+        }
+        window->cursor_locked = true;
+    } else {
+        XUngrabPointer(window->display, CurrentTime);
+        window->cursor_locked = false;
+    }
+    XFlush(window->display);
+    return true;
+}
+
+bool window_is_cursor_locked(const Window *window) {
+    if (window == NULL) {
+        return false;
+    }
+    return window->cursor_locked;
+}
+
+bool window_center_cursor(Window *window) {
+    if (window == NULL || window->display == NULL || window->xwindow == 0) {
+        return false;
+    }
+    const s32 cx = window->client_width / 2;
+    const s32 cy = window->client_height / 2;
+    XWarpPointer(window->display, None, window->xwindow, 0, 0, 0u, 0u, cx, cy);
     XFlush(window->display);
     return true;
 }
