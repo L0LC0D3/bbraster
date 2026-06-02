@@ -301,23 +301,6 @@ static bool bbr_screen_triangle_fully_outside(s32 min_x, s32 min_y, s32 max_x, s
     return (max_x <= clip_x0 || max_y <= clip_y0 || min_x >= clip_x1 || min_y >= clip_y1);
 }
 
-static void bbr_screen_triangle_pixel_bounds(const BBR_VertexDecoded *v0,
-                                             const BBR_VertexDecoded *v1,
-                                             const BBR_VertexDecoded *v2,
-                                             s32 *out_min_x,
-                                             s32 *out_min_y,
-                                             s32 *out_max_x,
-                                             s32 *out_max_y) {
-    const f32 min_sx = fminf(v0->x, fminf(v1->x, v2->x));
-    const f32 min_sy = fminf(v0->y, fminf(v1->y, v2->y));
-    const f32 max_sx = fmaxf(v0->x, fmaxf(v1->x, v2->x));
-    const f32 max_sy = fmaxf(v0->y, fmaxf(v1->y, v2->y));
-    *out_min_x = (s32)floorf(min_sx);
-    *out_min_y = (s32)floorf(min_sy);
-    *out_max_x = (s32)ceilf(max_sx);
-    *out_max_y = (s32)ceilf(max_sy);
-}
-
 static bool bbr_is_supported_color_format(BBR_Format format) {
     return format == BBR_FORMAT_BGRA8_UNORM;
 }
@@ -1016,38 +999,52 @@ static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass,
 #if BBR_ENABLE_STAGE_TIMING
     u64 t_proj0 = 0u;
     u64 t_proj1 = 0u;
-    u64 t_scrn1 = 0u;
     if (stage_sample) {
         t_proj0 = bbr_stage_read_cycles();
     }
 #endif
 
     BBR_VertexDecoded tri_screen[3];
-    for (u32 vi = 0; vi < 3u; ++vi) {
+    f32 min_sx = 0.0f;
+    f32 min_sy = 0.0f;
+    f32 max_sx = 0.0f;
+    f32 max_sy = 0.0f;
+    const f32 focal = draw->camera.focal_length;
+    for (u32 vi = 0u; vi < 3u; ++vi) {
         const BBR_CameraVertex *cv = &tri[vi];
         const f32 inv_z = 1.0f / cv->z;
-        tri_screen[vi].x = pass->half_w + cv->x * inv_z * draw->camera.focal_length;
-        tri_screen[vi].y = pass->half_h - cv->y * inv_z * draw->camera.focal_length;
-        tri_screen[vi].z = cv->z;
-        tri_screen[vi].color_bgra8 = bbr_rgba8_to_bgra8(cv->color_rgba8);
+        const f32 sx = pass->half_w + cv->x * inv_z * focal;
+        const f32 sy = pass->half_h - cv->y * inv_z * focal;
+        BBR_VertexDecoded *dst = &tri_screen[vi];
+        dst->x = sx;
+        dst->y = sy;
+        dst->z = cv->z;
+        dst->color_bgra8 = bbr_rgba8_to_bgra8(cv->color_rgba8);
+        if (vi == 0u) {
+            min_sx = sx;
+            max_sx = sx;
+            min_sy = sy;
+            max_sy = sy;
+        } else {
+            if (sx < min_sx) {
+                min_sx = sx;
+            }
+            if (sx > max_sx) {
+                max_sx = sx;
+            }
+            if (sy < min_sy) {
+                min_sy = sy;
+            }
+            if (sy > max_sy) {
+                max_sy = sy;
+            }
+        }
     }
-#if BBR_ENABLE_STAGE_TIMING
-    if (stage_sample) {
-        t_proj1 = bbr_stage_read_cycles();
-    }
-#endif
 
-    s32 screen_min_x = 0;
-    s32 screen_min_y = 0;
-    s32 screen_max_x = 0;
-    s32 screen_max_y = 0;
-    bbr_screen_triangle_pixel_bounds(&tri_screen[0],
-                                     &tri_screen[1],
-                                     &tri_screen[2],
-                                     &screen_min_x,
-                                     &screen_min_y,
-                                     &screen_max_x,
-                                     &screen_max_y);
+    const s32 screen_min_x = (s32)floorf(min_sx);
+    const s32 screen_min_y = (s32)floorf(min_sy);
+    const s32 screen_max_x = (s32)ceilf(max_sx);
+    const s32 screen_max_y = (s32)ceilf(max_sy);
     const bool screen_culled = bbr_screen_triangle_fully_outside(screen_min_x,
                                                                   screen_min_y,
                                                                   screen_max_x,
@@ -1058,9 +1055,8 @@ static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass,
                                                                   pass->clip_y1);
 #if BBR_ENABLE_STAGE_TIMING
     if (stage_sample) {
-        t_scrn1 = bbr_stage_read_cycles();
+        t_proj1 = bbr_stage_read_cycles();
         bbr_stage_time_add_sampled_cycles(pass->stage_project_ms, t_proj1 - t_proj0);
-        bbr_stage_time_add_sampled_cycles(pass->stage_screen_cull_ms, t_scrn1 - t_proj1);
     }
 #endif
     if (screen_culled) {
