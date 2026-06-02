@@ -19,6 +19,7 @@
 
 static BBR_TransformTrianglesFn g_transform_tris = bbr_transform_tris_scalar;
 static MeshCullCollectFn g_mesh_cull_collect = mesh_cull_collect_scalar;
+static MeshCullLeafProcessor g_mesh_cull_leaf = mesh_cull_process_leaf_scalar;
 static BBR_SimdLevel g_simd_level = BBR_SIMD_SCALAR;
 static bool g_simd_runtime_initialized = false;
 
@@ -130,6 +131,7 @@ void bbr_simd_runtime_init(void) {
 
     g_transform_tris = bbr_transform_tris_scalar;
     g_mesh_cull_collect = mesh_cull_collect_scalar;
+    g_mesh_cull_leaf = mesh_cull_process_leaf_scalar;
     g_simd_level = BBR_SIMD_SCALAR;
 
 #if BBR_SIMD_X86
@@ -140,11 +142,13 @@ void bbr_simd_runtime_init(void) {
 #if defined(__x86_64__) || defined(_M_X64)
     g_transform_tris = bbr_transform_tris_sse2;
     g_mesh_cull_collect = mesh_cull_collect_sse2;
+    g_mesh_cull_leaf = mesh_cull_process_leaf_sse2;
     g_simd_level = BBR_SIMD_SSE2;
 #else
     if (features.sse2) {
         g_transform_tris = bbr_transform_tris_sse2;
         g_mesh_cull_collect = mesh_cull_collect_sse2;
+        g_mesh_cull_leaf = mesh_cull_process_leaf_sse2;
         g_simd_level = BBR_SIMD_SSE2;
     }
 #endif
@@ -154,6 +158,7 @@ void bbr_simd_runtime_init(void) {
     if (features.avx) {
         g_transform_tris = bbr_transform_tris_avx;
         g_mesh_cull_collect = mesh_cull_collect_avx;
+        g_mesh_cull_leaf = mesh_cull_process_leaf_avx;
         g_simd_level = BBR_SIMD_AVX;
     }
     if (features.avx2) {
@@ -209,4 +214,8 @@ const char *bbr_transform_simd_level_name(void) {
 
 MeshCullCollectFn mesh_cull_collect_fn(void) {
     return g_mesh_cull_collect;
+}
+
+MeshCullLeafProcessor mesh_cull_leaf_processor_fn(void) {
+    return g_mesh_cull_leaf;
 }

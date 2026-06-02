@@ -1,4 +1,5 @@
 #include "mesh_cull_internal.h"
+#include "mesh_cull_hiz.h"
 #include "bbr_simd_internal.h"
 #include "bbr_simd_internal_common.h"
 
@@ -139,17 +140,9 @@ static void mesh_cull_emit_subtree(const MeshCuller *culler, s32 node_index, Mes
             if (state->result != NULL) {
                 ++state->result->tested_clusters;
             }
-            if (!mesh_cull_append_cluster_indices(culler,
-                                                  cluster,
-                                                  state->out_indices,
-                                                  state->out_capacity,
-                                                  &state->out_index_count)) {
+            if (!mesh_cull_try_emit_cluster(culler, cluster, state->frame, state->instance, state)) {
                 state->out_index_count = 0xffffffffu;
                 return;
-            }
-            if (state->result != NULL) {
-                ++state->result->visible_clusters;
-                state->result->visible_triangles += cluster->index_count / 3u;
             }
         }
         return;
@@ -191,17 +184,9 @@ void mesh_cull_process_leaf_scalar(const MeshCuller *culler,
         if (!mesh_cull_sphere_visible_camera(frame, cam_x, cam_y, cam_z, cam_r)) {
             continue;
         }
-        if (!mesh_cull_append_cluster_indices(culler,
-                                              cluster,
-                                              state->out_indices,
-                                              state->out_capacity,
-                                              &state->out_index_count)) {
+        if (!mesh_cull_try_emit_cluster(culler, cluster, frame, instance, state)) {
             state->out_index_count = 0xffffffffu;
             return;
-        }
-        if (state->result != NULL) {
-            ++state->result->visible_clusters;
-            state->result->visible_triangles += cluster->index_count / 3u;
         }
     }
 }
@@ -298,6 +283,12 @@ bool mesh_cull_collect_with_leaf(const MeshCuller *culler,
         .out_capacity = out_capacity,
         .out_index_count = 0u,
         .result = out_result,
+        .frame = frame,
+        .instance = instance,
+        .hiz = NULL,
+        .viewport_width = 0,
+        .viewport_height = 0,
+        .focal_length = 0.0f,
     };
     if (!mesh_cull_traverse(culler, frame, instance, leaf_fn, &state)) {
         return false;
@@ -327,6 +318,43 @@ bool mesh_cull_collect_scalar(const MeshCuller *culler,
                                        out_capacity,
                                        out_index_count,
                                        out_result);
+}
+
+bool mesh_cull_collect_hiz(const MeshCuller *culler,
+                           const MeshCullFrameCtx *frame,
+                           const MeshCullInstanceCtx *instance,
+                           const BBR_HiZ *hiz,
+                           s32 viewport_width,
+                           s32 viewport_height,
+                           f32 focal_length,
+                           MeshCullLeafProcessor leaf_fn,
+                           u32 *out_indices,
+                           u32 out_capacity,
+                           u32 *out_index_count,
+                           MeshCullResult *out_result) {
+    MeshCullCollectState state = {
+        .out_indices = out_indices,
+        .out_capacity = out_capacity,
+        .out_index_count = 0u,
+        .result = out_result,
+        .frame = frame,
+        .instance = instance,
+        .hiz = hiz,
+        .viewport_width = viewport_width,
+        .viewport_height = viewport_height,
+        .focal_length = focal_length,
+    };
+    if (!mesh_cull_traverse(culler, frame, instance, leaf_fn, &state)) {
+        return false;
+    }
+    if (state.out_index_count == 0xffffffffu) {
+        return false;
+    }
+    *out_index_count = state.out_index_count;
+    if (out_result != NULL && state.out_index_count == culler->index_count) {
+        out_result->draw_original_indices = true;
+    }
+    return true;
 }
 
 static bool build_cluster_bounds(MeshCuller *culler,
@@ -375,6 +403,12 @@ static bool build_cluster_bounds(MeshCuller *culler,
     cluster->cy = cy;
     cluster->cz = cz;
     cluster->radius = sqrtf(r2);
+    cluster->min_x = min_x;
+    cluster->min_y = min_y;
+    cluster->min_z = min_z;
+    cluster->max_x = max_x;
+    cluster->max_y = max_y;
+    cluster->max_z = max_z;
     return true;
 }
 
@@ -623,6 +657,43 @@ bool mesh_culler_collect_visible_indices_frame(const MeshCuller *culler,
     MeshCullInstanceCtx instance_ctx;
     mesh_cull_instance_ctx_from_instance(instance, &instance_ctx);
     return mesh_cull_collect_fn()(culler, frame, &instance_ctx, out_indices, out_capacity, out_index_count, out_result);
+}
+
+bool mesh_culler_collect_visible_indices_hiz_frame(const MeshCuller *culler,
+                                                   const MeshCullFrame *frame,
+                                                   const MeshCullInstance *instance,
+                                                   const BBR_HiZ *hiz,
+                                                   s32 viewport_width,
+                                                   s32 viewport_height,
+                                                   f32 focal_length,
+                                                   u32 *out_indices,
+                                                   u32 out_capacity,
+                                                   u32 *out_index_count,
+                                                   MeshCullResult *out_result) {
+    if (culler == NULL || frame == NULL || instance == NULL || hiz == NULL ||
+        out_indices == NULL || out_index_count == NULL ||
+        viewport_width <= 0 || viewport_height <= 0 || focal_length <= 0.0f) {
+        return false;
+    }
+    *out_index_count = 0u;
+    if (out_result != NULL) {
+        memset(out_result, 0, sizeof(*out_result));
+    }
+
+    MeshCullInstanceCtx instance_ctx;
+    mesh_cull_instance_ctx_from_instance(instance, &instance_ctx);
+    return mesh_cull_collect_hiz(culler,
+                                 frame,
+                                 &instance_ctx,
+                                 hiz,
+                                 viewport_width,
+                                 viewport_height,
+                                 focal_length,
+                                 mesh_cull_leaf_processor_fn(),
+                                 out_indices,
+                                 out_capacity,
+                                 out_index_count,
+                                 out_result);
 }
 
 bool mesh_culler_collect_visible_indices(const MeshCuller *culler,

@@ -4,6 +4,7 @@
 #include "bbraster.h"
 #include "model_loader.h"
 #include "mesh_culler.h"
+#include "bbr_hiz.h"
 #include "bbr_simd_internal.h"
 #include <math.h>
 #include <stdlib.h>
@@ -51,7 +52,31 @@ typedef struct DrawInstance {
     f32 tx;
     f32 ty;
     f32 tz;
+    f32 sort_cam_z;
 } DrawInstance;
+
+static int draw_instance_cmp_front_to_back(const void *a, const void *b) {
+    const DrawInstance *ia = (const DrawInstance *)a;
+    const DrawInstance *ib = (const DrawInstance *)b;
+    if (ia->sort_cam_z < ib->sort_cam_z) {
+        return -1;
+    }
+    if (ia->sort_cam_z > ib->sort_cam_z) {
+        return 1;
+    }
+    return 0;
+}
+
+static void hiz_update_timed(BBR_HiZ *hiz,
+                           const f32 *full_depth,
+                           s32 full_pitch_floats,
+                           f64 *out_build_ms,
+                           u32 *out_update_count) {
+    const f64 t0 = helpers_time_now_seconds();
+    bbr_hiz_update_from_depth(hiz, full_depth, full_pitch_floats);
+    *out_build_ms += (helpers_time_now_seconds() - t0) * 1000.0;
+    ++*out_update_count;
+}
 
 typedef struct DebugCameraParams {
     f32 x;
@@ -351,7 +376,9 @@ int main(int argc, char **argv) {
     DrawInstance *instance_buffer = NULL;
     u32 instance_buffer_capacity = 0u;
     MeshCuller *mesh_culler = NULL;
+    BBR_HiZ *mesh_hiz = NULL;
     bool mesh_bvh_enabled = true;
+    bool mesh_hiz_enabled = true;
     u32 *culled_indices = NULL;
     u32 culled_indices_capacity = 0u;
     if (argc >= 2) {
@@ -490,6 +517,11 @@ int main(int argc, char **argv) {
     u32 frame_instance_triangles_drawn = 0u;
     u32 frame_clusters_tested = 0u;
     u32 frame_clusters_visible = 0u;
+    u32 frame_clusters_occluded = 0u;
+    u32 frame_occluded_triangles = 0u;
+    f64 frame_hiz_build_ms = 0.0;
+    f64 frame_hiz_cull_ms = 0.0;
+    u32 frame_hiz_update_count = 0u;
     BBR_FrameStats frame_stats = {0};
     while (!window_should_close(window)) {
         WindowEvent event;
@@ -543,6 +575,10 @@ int main(int argc, char **argv) {
                 }
                 if (event.data.key.key == KEY_5) {
                     mesh_bvh_enabled = !mesh_bvh_enabled;
+                    continue;
+                }
+                if (event.data.key.key == KEY_6) {
+                    mesh_hiz_enabled = !mesh_hiz_enabled;
                     continue;
                 }
                 if (event.data.key.key == KEY_W) key_w = true;
@@ -621,6 +657,8 @@ int main(int argc, char **argv) {
                 free(canvas_depth);
                 free(debug_color);
                 free(debug_depth);
+                bbr_hiz_destroy(mesh_hiz);
+                mesh_hiz = NULL;
                 canvas_color = NULL;
                 canvas_depth = NULL;
                 debug_color = NULL;
@@ -655,6 +693,16 @@ int main(int argc, char **argv) {
                 canvas_width = desired_canvas_width;
                 canvas_height = desired_canvas_height;
                 canvas_recreate = false;
+
+                {
+                    BBR_HiZDesc hiz_desc = {
+                        .full_width = canvas_width,
+                        .full_height = canvas_height,
+                    };
+                    if (!bbr_hiz_create(&mesh_hiz, &hiz_desc)) {
+                        fprintf(stderr, "failed to create Hi-Z buffer\n");
+                    }
+                }
             }
 
             const f64 frame_end_seconds = helpers_time_now_seconds();
@@ -765,7 +813,20 @@ int main(int argc, char **argv) {
                     frame_instance_triangles_drawn = 0u;
                     frame_clusters_tested = 0u;
                     frame_clusters_visible = 0u;
+                    frame_clusters_occluded = 0u;
+                    frame_occluded_triangles = 0u;
+                    frame_hiz_build_ms = 0.0;
+                    frame_hiz_cull_ms = 0.0;
+                    frame_hiz_update_count = 0u;
                     memset(&frame_stats, 0, sizeof(frame_stats));
+
+                    if (mesh_hiz != NULL && mesh_hiz_enabled && pipeline.depth.test_enable) {
+                        hiz_update_timed(mesh_hiz,
+                                         canvas_depth,
+                                         canvas_width,
+                                         &frame_hiz_build_ms,
+                                         &frame_hiz_update_count);
+                    }
 
                     if (frame_instance_total > instance_buffer_capacity) {
                         DrawInstance *next = (DrawInstance *)realloc(instance_buffer,
@@ -834,6 +895,13 @@ int main(int argc, char **argv) {
                                                  0.0f,
                                                  0.0f);
                         (void)bbr_draw_mesh_3d(raster, &draw_tonnel);
+                        if (mesh_hiz != NULL && mesh_hiz_enabled && pipeline.depth.test_enable) {
+                            hiz_update_timed(mesh_hiz,
+                                             canvas_depth,
+                                             canvas_width,
+                                             &frame_hiz_build_ms,
+                                             &frame_hiz_update_count);
+                        }
                     }
 
                     for (s32 row = 0; row < grid_rows; ++row) {
@@ -872,15 +940,24 @@ int main(int argc, char **argv) {
                                 .tx = tx,
                                 .ty = ty,
                                 .tz = tz,
+                                .sort_cam_z = center_cam_z,
                             };
                             instance_buffer[frame_instance_visible] = instance;
                             ++frame_instance_visible;
                         }
                     }
 
+                    if (frame_instance_visible > 1u) {
+                        qsort(instance_buffer,
+                              (size_t)frame_instance_visible,
+                              sizeof(DrawInstance),
+                              draw_instance_cmp_front_to_back);
+                    }
+
                     MeshCullView mesh_cull_view;
                     MeshCullFrame mesh_cull_frame;
                     const bool use_mesh_bvh = mesh_bvh_enabled && mesh_culler != NULL;
+                    const bool use_mesh_hiz = mesh_hiz_enabled && use_mesh_bvh && mesh_hiz != NULL && pipeline.depth.test_enable;
                     if (use_mesh_bvh) {
                         mesh_cull_view_from_perspective(&mesh_cull_view,
                                                         cam_x,
@@ -922,15 +999,35 @@ int main(int argc, char **argv) {
                             };
                             MeshCullResult cres = {0};
                             u32 visible_index_count = 0u;
-                            if (mesh_culler_collect_visible_indices_frame(mesh_culler,
-                                                                          &mesh_cull_frame,
-                                                                          &inst,
-                                                                          culled_indices,
-                                                                          culled_indices_capacity,
-                                                                          &visible_index_count,
-                                                                          &cres)) {
+                            bool collected = false;
+                            if (use_mesh_hiz) {
+                                const f64 hiz_cull_t0 = helpers_time_now_seconds();
+                                collected = mesh_culler_collect_visible_indices_hiz_frame(mesh_culler,
+                                                                                          &mesh_cull_frame,
+                                                                                          &inst,
+                                                                                          mesh_hiz,
+                                                                                          canvas_width,
+                                                                                          canvas_height,
+                                                                                          focal,
+                                                                                          culled_indices,
+                                                                                          culled_indices_capacity,
+                                                                                          &visible_index_count,
+                                                                                          &cres);
+                                frame_hiz_cull_ms += (helpers_time_now_seconds() - hiz_cull_t0) * 1000.0;
+                            } else {
+                                collected = mesh_culler_collect_visible_indices_frame(mesh_culler,
+                                                                                      &mesh_cull_frame,
+                                                                                      &inst,
+                                                                                      culled_indices,
+                                                                                      culled_indices_capacity,
+                                                                                      &visible_index_count,
+                                                                                      &cres);
+                            }
+                            if (collected) {
                                 frame_clusters_tested += cres.tested_clusters;
                                 frame_clusters_visible += cres.visible_clusters;
+                                frame_clusters_occluded += cres.occluded_clusters;
+                                frame_occluded_triangles += cres.occluded_triangles;
                                 frame_instance_triangles_drawn += cres.visible_triangles;
                                 if (visible_index_count == 0u) {
                                     continue;
@@ -945,6 +1042,13 @@ int main(int argc, char **argv) {
                             frame_instance_triangles_drawn += active_triangle_count;
                         }
                         (void)bbr_draw_mesh_3d(raster, &draw_instance);
+                        if (use_mesh_hiz) {
+                            hiz_update_timed(mesh_hiz,
+                                             canvas_depth,
+                                             canvas_width,
+                                             &frame_hiz_build_ms,
+                                             &frame_hiz_update_count);
+                        }
                     }
                     (void)bbr_get_frame_stats(raster, &frame_stats);
                 }
@@ -989,7 +1093,7 @@ int main(int argc, char **argv) {
             window_debug_text_clear(window);
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(0), 0x00ffffffu, "ESC to quit");
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(1), 0x00ffffffu, "WASDQE move, click lock, MMB unlock");
-            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(2), 0x00ffffffu, "0 DebugTris 1 Cull 2 FrontFace 3 DepthTest 4 DepthWrite 5 MeshBVH");
+            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(2), 0x00ffffffu, "0 DebugTris 1 Cull 2 FrontFace 3 DepthTest 4 DepthWrite 5 MeshBVH 6 Hi-Z");
             window_debug_text_printf(window,
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(3),
@@ -1048,8 +1152,9 @@ int main(int argc, char **argv) {
                                          8,
                                          WINDOW_DEBUG_TEXT_Y(10),
                                          0x00b0d0ffu,
-                                         "Cull: instance-sphere + mesh BVH:%s (%s) | xform:%s",
+                                         "Cull: BVH:%s Hi-Z:%s (%s) | xform:%s",
                                          use_external_model && mesh_culler != NULL && mesh_bvh_enabled ? "ON" : "OFF",
+                                         use_external_model && mesh_culler != NULL && mesh_hiz_enabled ? "ON" : "OFF",
                                          mesh_culler_simd_level_name(),
                                          bbr_transform_simd_level_name());
                 window_debug_text_printf(window,
@@ -1066,16 +1171,26 @@ int main(int argc, char **argv) {
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(12),
                                      0x00a0ffd0u,
-                                     "Instances total:%u frustumVisible:%u culled:%u clusters vis/test:%u/%u",
+                                     "Instances total:%u frustumVisible:%u culled:%u clusters vis/test/occl:%u/%u/%u",
                                      (unsigned)frame_instance_total,
                                      (unsigned)frame_instance_visible,
                                      (unsigned)frame_instance_culled,
                                      (unsigned)frame_clusters_visible,
-                                     (unsigned)frame_clusters_tested);
-#if BBR_ENABLE_STAGE_TIMING
+                                     (unsigned)frame_clusters_tested,
+                                     (unsigned)frame_clusters_occluded);
             window_debug_text_printf(window,
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(13),
+                                     0x00ffd0a0u,
+                                     "Hi-Z occl tris:%u build:%.2fms cull:%.2fms upd:%u",
+                                     (unsigned)frame_occluded_triangles,
+                                     frame_hiz_build_ms,
+                                     frame_hiz_cull_ms,
+                                     (unsigned)frame_hiz_update_count);
+#if BBR_ENABLE_STAGE_TIMING
+            window_debug_text_printf(window,
+                                     8,
+                                     WINDOW_DEBUG_TEXT_Y(14),
                                      0x00c0ffc0u,
                                      "Stage ms~ xform:%.1f near:%.1f proj:%.1f scrn:%.1f rast:%.1f",
                                      frame_stats.stage_transform_cull_ms,
@@ -1084,8 +1199,8 @@ int main(int argc, char **argv) {
                                      frame_stats.stage_screen_cull_ms,
                                      frame_stats.stage_raster_ms);
 #endif
-            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(14), 0x00a0ff80u, "Main pass time: %.3f ms", main_pass_time_avg_ms);
-            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(15), 0x0080d0a0u, "Total frame time: %.3f ms", frame_time_avg_ms);
+            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(15), 0x00a0ff80u, "Main pass time: %.3f ms", main_pass_time_avg_ms);
+            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(16), 0x0080d0a0u, "Total frame time: %.3f ms", frame_time_avg_ms);
             (void)window_present_canvas(window,
                                         (const u8 *)canvas_color,
                                         canvas_width,
@@ -1098,6 +1213,7 @@ int main(int argc, char **argv) {
     free(culled_indices);
     free(wall_draw_vertices);
     mesh_culler_destroy(mesh_culler);
+    bbr_hiz_destroy(mesh_hiz);
     free(canvas_color);
     free(canvas_depth);
     free(debug_color);

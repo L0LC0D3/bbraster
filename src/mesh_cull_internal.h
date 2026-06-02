@@ -1,6 +1,7 @@
 #ifndef BBR_MESH_CULL_INTERNAL_H
 #define BBR_MESH_CULL_INTERNAL_H
 
+#include "bbr_hiz.h"
 #include "mesh_culler.h"
 
 typedef MeshCullFrame MeshCullFrameCtx;
@@ -12,6 +13,12 @@ typedef struct MeshCullCluster {
     f32 cy;
     f32 cz;
     f32 radius;
+    f32 min_x;
+    f32 min_y;
+    f32 min_z;
+    f32 max_x;
+    f32 max_y;
+    f32 max_z;
 } MeshCullCluster;
 
 typedef struct MeshCullBvhNode {
@@ -58,6 +65,12 @@ typedef struct MeshCullCollectState {
     u32 out_capacity;
     u32 out_index_count;
     MeshCullResult *result;
+    const MeshCullFrameCtx *frame;
+    const MeshCullInstanceCtx *instance;
+    const BBR_HiZ *hiz;
+    s32 viewport_width;
+    s32 viewport_height;
+    f32 focal_length;
 } MeshCullCollectState;
 
 typedef void (*MeshCullLeafProcessor)(const MeshCuller *culler,
@@ -113,5 +126,18 @@ bool mesh_cull_collect_scalar(const MeshCuller *culler,
                               u32 out_capacity,
                               u32 *out_index_count,
                               MeshCullResult *out_result);
+
+bool mesh_cull_collect_hiz(const MeshCuller *culler,
+                           const MeshCullFrameCtx *frame,
+                           const MeshCullInstanceCtx *instance,
+                           const BBR_HiZ *hiz,
+                           s32 viewport_width,
+                           s32 viewport_height,
+                           f32 focal_length,
+                           MeshCullLeafProcessor leaf_fn,
+                           u32 *out_indices,
+                           u32 out_capacity,
+                           u32 *out_index_count,
+                           MeshCullResult *out_result);
 
 #endif

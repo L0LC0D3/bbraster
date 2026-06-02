@@ -42,6 +42,7 @@ BBR_TransformSimdLevel bbr_transform_simd_level(void);
 const char *bbr_transform_simd_level_name(void);
 
 MeshCullCollectFn mesh_cull_collect_fn(void);
+MeshCullLeafProcessor mesh_cull_leaf_processor_fn(void);
 
 #if BBR_SIMD_HAVE_SSE2
 void bbr_transform_tris_sse2(const BBR_CameraTransform *xf,
@@ -49,6 +50,13 @@ void bbr_transform_tris_sse2(const BBR_CameraTransform *xf,
                              const u32 *indices,
                              u32 triangle_count,
                              BBR_CameraVertex *out_vertices);
+
+void mesh_cull_process_leaf_sse2(const MeshCuller *culler,
+                                 const MeshCullFrameCtx *frame,
+                                 const MeshCullInstanceCtx *instance,
+                                 u32 order_begin,
+                                 u32 order_count,
+                                 MeshCullCollectState *state);
 
 bool mesh_cull_collect_sse2(const MeshCuller *culler,
                             const MeshCullFrameCtx *frame,
@@ -70,6 +78,13 @@ void bbr_transform_tris_avx2(const BBR_CameraTransform *xf,
                              const u32 *indices,
                              u32 triangle_count,
                              BBR_CameraVertex *out_vertices);
+
+void mesh_cull_process_leaf_avx(const MeshCuller *culler,
+                                const MeshCullFrameCtx *frame,
+                                const MeshCullInstanceCtx *instance,
+                                u32 order_begin,
+                                u32 order_count,
+                                MeshCullCollectState *state);
 
 bool mesh_cull_collect_avx(const MeshCuller *culler,
                            const MeshCullFrameCtx *frame,

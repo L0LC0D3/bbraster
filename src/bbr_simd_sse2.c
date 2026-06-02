@@ -1,5 +1,6 @@
 #include "bbr_simd_internal.h"
 #include "bbr_simd_internal_common.h"
+#include "mesh_cull_hiz.h"
 
 #include <emmintrin.h>
 
@@ -148,7 +149,7 @@ static void mesh_cull_model_spheres_to_camera4(const MeshCullInstanceCtx *inst,
     *out_cr = _mm_mul_ps(mr, _mm_set1_ps(inst->abs_scale));
 }
 
-static void mesh_cull_process_leaf_sse2(const MeshCuller *culler,
+void mesh_cull_process_leaf_sse2(const MeshCuller *culler,
                                         const MeshCullFrameCtx *frame,
                                         const MeshCullInstanceCtx *instance,
                                         u32 order_begin,
@@ -199,17 +200,9 @@ static void mesh_cull_process_leaf_sse2(const MeshCuller *culler,
                 continue;
             }
             const MeshCullCluster *cluster = &culler->clusters[cluster_indices[lane]];
-            if (!mesh_cull_append_cluster_indices(culler,
-                                                  cluster,
-                                                  state->out_indices,
-                                                  state->out_capacity,
-                                                  &state->out_index_count)) {
+            if (!mesh_cull_try_emit_cluster(culler, cluster, frame, instance, state)) {
                 state->out_index_count = 0xffffffffu;
                 return;
-            }
-            if (state->result != NULL) {
-                ++state->result->visible_clusters;
-                state->result->visible_triangles += cluster->index_count / 3u;
             }
         }
         i += 4u;

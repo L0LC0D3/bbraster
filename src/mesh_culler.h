@@ -2,6 +2,7 @@
 #define BBR_MESH_CULLER_H
 
 #include "bbr_camera.h"
+#include "bbr_hiz.h"
 #include "bbraster.h"
 
 #if defined(__cplusplus)
@@ -50,6 +51,8 @@ typedef struct MeshCullResult {
     u32 tested_clusters;
     u32 visible_clusters;
     u32 visible_triangles;
+    u32 occluded_clusters;
+    u32 occluded_triangles;
     bool draw_original_indices;
 } MeshCullResult;
 
@@ -111,6 +114,18 @@ bool mesh_culler_collect_visible_indices_frame(const MeshCuller *culler,
                                                u32 out_capacity,
                                                u32 *out_index_count,
                                                MeshCullResult *out_result);
+
+bool mesh_culler_collect_visible_indices_hiz_frame(const MeshCuller *culler,
+                                                   const MeshCullFrame *frame,
+                                                   const MeshCullInstance *instance,
+                                                   const BBR_HiZ *hiz,
+                                                   s32 viewport_width,
+                                                   s32 viewport_height,
+                                                   f32 focal_length,
+                                                   u32 *out_indices,
+                                                   u32 out_capacity,
+                                                   u32 *out_index_count,
+                                                   MeshCullResult *out_result);
 
 #if defined(__cplusplus)
 }
