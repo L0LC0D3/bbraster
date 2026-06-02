@@ -621,6 +621,11 @@ int main(int argc, char **argv) {
                     }
                     continue;
                 }
+                if (event.data.key.key == KEY_0) {
+                    pipeline.debug_triangle_colors = !pipeline.debug_triangle_colors;
+                    (void)bbr_set_pipeline(raster, &pipeline);
+                    continue;
+                }
                 if (event.data.key.key == KEY_W) key_w = true;
                 if (event.data.key.key == KEY_A) key_a = true;
                 if (event.data.key.key == KEY_S) key_s = true;
@@ -1371,12 +1376,13 @@ int main(int argc, char **argv) {
             window_debug_text_clear(window);
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(0), 0x00ffffffu, "ESC to quit");
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(1), 0x00ffffffu, "WASDQE move, click lock, MMB unlock");
-            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(2), 0x00ffffffu, "1 Cull 2 FrontFace 3 DepthTest 4 DepthWrite");
+            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(2), 0x00ffffffu, "0 DebugTris 1 Cull 2 FrontFace 3 DepthTest 4 DepthWrite");
             window_debug_text_printf(window,
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(3),
                                      0x00ffffffu,
-                                     "Cull:%s Front:%s DepthTest:%s DepthWrite:%s",
+                                     "DebugTris:%s Cull:%s Front:%s DepthTest:%s DepthWrite:%s",
+                                     pipeline.debug_triangle_colors ? "ON" : "OFF",
                                      cull_mode_name(pipeline.cull_mode),
                                      front_face_name(pipeline.front_face),
                                      pipeline.depth.test_enable ? "ON" : "OFF",
@@ -1462,12 +1468,6 @@ int main(int argc, char **argv) {
                                      frame_stats.stage_hzb_build_ms,
                                      frame_stats.stage_hzb_test_ms,
                                      frame_stats.stage_raster_ms);
-#else
-            window_debug_text_printf(window,
-                                     8,
-                                     WINDOW_DEBUG_TEXT_Y(13),
-                                     0x00808080u,
-                                     "Stage ms: off (CFLAGS+=-DBBR_ENABLE_STAGE_TIMING=1)");
 #endif
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(14), 0x00a0ff80u, "Main pass time: %.3f ms", main_pass_time_avg_ms);
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(15), 0x0080d0a0u, "Total frame time: %.3f ms", frame_time_avg_ms);

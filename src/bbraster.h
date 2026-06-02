@@ -153,6 +153,8 @@ typedef struct BBR_PipelineState {
     BBR_BlendMode blend_mode;
     BBR_DepthState depth;
     BBR_SamplerState sampler;
+    /* Flat random color per triangle (toggle with KEY_0 in demo). */
+    bool debug_triangle_colors;
 } BBR_PipelineState;
 
 typedef struct BBR_VertexLayout {
