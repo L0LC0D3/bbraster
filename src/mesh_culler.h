@@ -1,6 +1,7 @@
 #ifndef BBR_MESH_CULLER_H
 #define BBR_MESH_CULLER_H
 
+#include "bbr_camera.h"
 #include "bbraster.h"
 
 #if defined(__cplusplus)
@@ -52,6 +53,17 @@ typedef struct MeshCullResult {
 } MeshCullResult;
 
 typedef struct MeshCuller MeshCuller;
+
+void mesh_cull_view_from_perspective(MeshCullView *out,
+                                     f32 cam_x,
+                                     f32 cam_y,
+                                     f32 cam_z,
+                                     f32 near_plane,
+                                     f32 far_plane,
+                                     s32 viewport_width,
+                                     s32 viewport_height,
+                                     f32 focal_length,
+                                     const BBR_CameraBasis *basis);
 
 bool mesh_culler_build(MeshCuller **out_culler, const MeshCullBuildDesc *desc);
 void mesh_culler_destroy(MeshCuller *culler);

@@ -4,6 +4,42 @@
 #include <string.h>
 #include <math.h>
 
+void mesh_cull_view_from_perspective(MeshCullView *out,
+                                     f32 cam_x,
+                                     f32 cam_y,
+                                     f32 cam_z,
+                                     f32 near_plane,
+                                     f32 far_plane,
+                                     s32 viewport_width,
+                                     s32 viewport_height,
+                                     f32 focal_length,
+                                     const BBR_CameraBasis *basis) {
+    BBR_PerspectiveFrustum frustum;
+    bbr_perspective_frustum_from_viewport(viewport_width,
+                                          viewport_height,
+                                          focal_length,
+                                          near_plane,
+                                          far_plane,
+                                          &frustum);
+    out->cam_x = cam_x;
+    out->cam_y = cam_y;
+    out->cam_z = cam_z;
+    out->near_plane = near_plane;
+    out->far_plane = far_plane;
+    out->tan_half_x = frustum.tan_half_x;
+    out->tan_half_y = frustum.tan_half_y;
+    out->x_plane_scale = frustum.x_plane_scale;
+    out->y_plane_scale = frustum.y_plane_scale;
+    out->fwd_x = basis->fwd_x;
+    out->fwd_y = basis->fwd_y;
+    out->fwd_z = basis->fwd_z;
+    out->right_x = basis->right_x;
+    out->right_z = basis->right_z;
+    out->up_x = basis->up_x;
+    out->up_y = basis->up_y;
+    out->up_z = basis->up_z;
+}
+
 /* Model-space BVH bounds and traversal use Q12 fixed-point (1/4096 per unit). */
 #define MESH_CULL_FRAC 12
 #define MESH_CULL_ONE (1 << MESH_CULL_FRAC)

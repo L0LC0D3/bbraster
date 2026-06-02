@@ -1,4 +1,5 @@
 #include "bbraster.h"
+#include "bbr_camera.h"
 #include "bbr_transform_internal.h"
 
 #if BBR_ENABLE_STAGE_TIMING
@@ -1106,18 +1107,16 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
     const f32 half_h = (f32)draw->target_height * 0.5f;
     const f32 near_plane = draw->camera.near_plane;
     const f32 far_plane = draw->camera.far_plane;
-    const f32 cam_cy = cosf(draw->camera.yaw);
-    const f32 cam_sy = sinf(draw->camera.yaw);
-    const f32 cam_cp = cosf(draw->camera.pitch);
-    const f32 cam_sp = sinf(draw->camera.pitch);
-    const f32 fwd_x = cam_sy * cam_cp;
-    const f32 fwd_y = cam_sp;
-    const f32 fwd_z = cam_cy * cam_cp;
-    const f32 right_x = cam_cy;
-    const f32 right_z = -cam_sy;
-    const f32 up_x = -cam_sp * cam_sy;
-    const f32 up_y = cam_cp;
-    const f32 up_z = -cam_sp * cam_cy;
+    BBR_CameraBasis cam_basis;
+    bbr_camera_basis_from_yaw_pitch(draw->camera.yaw, draw->camera.pitch, &cam_basis);
+    const f32 fwd_x = cam_basis.fwd_x;
+    const f32 fwd_y = cam_basis.fwd_y;
+    const f32 fwd_z = cam_basis.fwd_z;
+    const f32 right_x = cam_basis.right_x;
+    const f32 right_z = cam_basis.right_z;
+    const f32 up_x = cam_basis.up_x;
+    const f32 up_y = cam_basis.up_y;
+    const f32 up_z = cam_basis.up_z;
 
     if (!bbr_build_model_space_cache(ctx, draw)) {
         return BBR_ERROR_OUT_OF_MEMORY;
@@ -1146,11 +1145,18 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
     s32 clip_y1 = draw->target_height;
     bbr_compute_effective_rect(ctx, &clip_x0, &clip_y0, &clip_x1, &clip_y1);
 
+    BBR_PerspectiveFrustum perspective_frustum;
+    bbr_perspective_frustum_from_viewport(draw->target_width,
+                                          draw->target_height,
+                                          draw->camera.focal_length,
+                                          near_plane,
+                                          far_plane,
+                                          &perspective_frustum);
     const BBR_FrustumCullParams frustum = {
         .near_plane = near_plane,
         .far_plane = far_plane,
-        .tan_half_x = half_w / draw->camera.focal_length,
-        .tan_half_y = half_h / draw->camera.focal_length,
+        .tan_half_x = perspective_frustum.tan_half_x,
+        .tan_half_y = perspective_frustum.tan_half_y,
     };
 
     BBR_MeshDrawPass mesh_pass = {

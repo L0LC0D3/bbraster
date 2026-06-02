@@ -683,6 +683,60 @@ bool model_load_obj(const char *path, BBR_ModelMesh *out_mesh) {
     return true;
 }
 
+BBR_ModelBounds model_compute_bounds(const BBR_Vertex3D *vertices, u32 vertex_count) {
+    BBR_ModelBounds bounds = {0};
+    if (vertices == NULL || vertex_count == 0u) {
+        return bounds;
+    }
+    f32 min_x = vertices[0].x;
+    f32 min_y = vertices[0].y;
+    f32 min_z = vertices[0].z;
+    f32 max_x = vertices[0].x;
+    f32 max_y = vertices[0].y;
+    f32 max_z = vertices[0].z;
+    for (u32 i = 1u; i < vertex_count; ++i) {
+        if (vertices[i].x < min_x) {
+            min_x = vertices[i].x;
+        }
+        if (vertices[i].y < min_y) {
+            min_y = vertices[i].y;
+        }
+        if (vertices[i].z < min_z) {
+            min_z = vertices[i].z;
+        }
+        if (vertices[i].x > max_x) {
+            max_x = vertices[i].x;
+        }
+        if (vertices[i].y > max_y) {
+            max_y = vertices[i].y;
+        }
+        if (vertices[i].z > max_z) {
+            max_z = vertices[i].z;
+        }
+    }
+    bounds.min_x = min_x;
+    bounds.min_y = min_y;
+    bounds.min_z = min_z;
+    bounds.max_x = max_x;
+    bounds.max_y = max_y;
+    bounds.max_z = max_z;
+    bounds.center_x = (min_x + max_x) * 0.5f;
+    bounds.center_y = (min_y + max_y) * 0.5f;
+    bounds.center_z = (min_z + max_z) * 0.5f;
+    f32 radius_sq = 0.0f;
+    for (u32 i = 0u; i < vertex_count; ++i) {
+        const f32 dx = vertices[i].x - bounds.center_x;
+        const f32 dy = vertices[i].y - bounds.center_y;
+        const f32 dz = vertices[i].z - bounds.center_z;
+        const f32 d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > radius_sq) {
+            radius_sq = d2;
+        }
+    }
+    bounds.radius = sqrtf(radius_sq);
+    return bounds;
+}
+
 void model_free(BBR_ModelMesh *mesh) {
     if (mesh == NULL) {
         return;
