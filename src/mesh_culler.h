@@ -50,7 +50,29 @@ typedef struct MeshCullResult {
     u32 tested_clusters;
     u32 visible_clusters;
     u32 visible_triangles;
+    bool draw_original_indices;
 } MeshCullResult;
+
+/* Precomputed per-frame camera/frustum state for BVH traversal (reuse across instances). */
+typedef struct MeshCullFrame {
+    f32 cam_x;
+    f32 cam_y;
+    f32 cam_z;
+    f32 near_plane;
+    f32 far_plane;
+    f32 tan_half_x;
+    f32 tan_half_y;
+    f32 x_plane_scale;
+    f32 y_plane_scale;
+    f32 right_x;
+    f32 right_z;
+    f32 up_x;
+    f32 up_y;
+    f32 up_z;
+    f32 fwd_x;
+    f32 fwd_y;
+    f32 fwd_z;
+} MeshCullFrame;
 
 typedef struct MeshCuller MeshCuller;
 
@@ -65,8 +87,14 @@ void mesh_cull_view_from_perspective(MeshCullView *out,
                                      f32 focal_length,
                                      const BBR_CameraBasis *basis);
 
+void mesh_cull_frame_from_view(const MeshCullView *view, MeshCullFrame *out_frame);
+
+void mesh_culler_runtime_init(void);
+
 bool mesh_culler_build(MeshCuller **out_culler, const MeshCullBuildDesc *desc);
 void mesh_culler_destroy(MeshCuller *culler);
+
+const char *mesh_culler_simd_level_name(void);
 
 bool mesh_culler_collect_visible_indices(const MeshCuller *culler,
                                          const MeshCullView *view,
@@ -75,6 +103,14 @@ bool mesh_culler_collect_visible_indices(const MeshCuller *culler,
                                          u32 out_capacity,
                                          u32 *out_index_count,
                                          MeshCullResult *out_result);
+
+bool mesh_culler_collect_visible_indices_frame(const MeshCuller *culler,
+                                               const MeshCullFrame *frame,
+                                               const MeshCullInstance *instance,
+                                               u32 *out_indices,
+                                               u32 out_capacity,
+                                               u32 *out_index_count,
+                                               MeshCullResult *out_result);
 
 #if defined(__cplusplus)
 }

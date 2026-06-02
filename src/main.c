@@ -351,6 +351,7 @@ int main(int argc, char **argv) {
     DrawInstance *instance_buffer = NULL;
     u32 instance_buffer_capacity = 0u;
     MeshCuller *mesh_culler = NULL;
+    bool mesh_bvh_enabled = true;
     u32 *culled_indices = NULL;
     u32 culled_indices_capacity = 0u;
     if (argc >= 2) {
@@ -403,6 +404,7 @@ int main(int argc, char **argv) {
     }
     BBR_ModelBounds tonnel_bounds = {0};
     tonnel_mesh_loaded = try_load_model_mesh(".\\models\\tonnel1.obj", "tonnel", &tonnel_mesh, &tonnel_bounds);
+    mesh_culler_runtime_init();
     {
         MeshCullBuildDesc cdesc = {
             .vertices = active_vertices,
@@ -537,6 +539,10 @@ int main(int argc, char **argv) {
                 if (event.data.key.key == KEY_0) {
                     pipeline.debug_triangle_colors = !pipeline.debug_triangle_colors;
                     (void)bbr_set_pipeline(raster, &pipeline);
+                    continue;
+                }
+                if (event.data.key.key == KEY_5) {
+                    mesh_bvh_enabled = !mesh_bvh_enabled;
                     continue;
                 }
                 if (event.data.key.key == KEY_W) key_w = true;
@@ -872,14 +878,32 @@ int main(int argc, char **argv) {
                         }
                     }
 
+                    MeshCullView mesh_cull_view;
+                    MeshCullFrame mesh_cull_frame;
+                    const bool use_mesh_bvh = mesh_bvh_enabled && mesh_culler != NULL;
+                    if (use_mesh_bvh) {
+                        mesh_cull_view_from_perspective(&mesh_cull_view,
+                                                        cam_x,
+                                                        cam_y,
+                                                        cam_z,
+                                                        draw_cube.camera.near_plane,
+                                                        draw_cube.camera.far_plane,
+                                                        canvas_width,
+                                                        canvas_height,
+                                                        focal,
+                                                        &cam_basis);
+                        mesh_cull_frame_from_view(&mesh_cull_view, &mesh_cull_frame);
+                    }
+
                     for (u32 i = 0u; i < frame_instance_visible; ++i) {
                         BBR_DrawMesh3DDesc draw_instance = draw_cube;
                         draw_instance.model.translation_x = instance_buffer[i].tx;
                         draw_instance.model.translation_y = instance_buffer[i].ty;
                         draw_instance.model.translation_z = instance_buffer[i].tz;
-                        if (mesh_culler != NULL) {
+                        if (use_mesh_bvh) {
                             if (culled_indices_capacity < active_index_count) {
-                                u32 *next_indices = (u32 *)realloc(culled_indices, (size_t)active_index_count * sizeof(u32));
+                                u32 *next_indices = (u32 *)realloc(culled_indices,
+                                                                   (size_t)active_index_count * sizeof(u32));
                                 if (next_indices == NULL) {
                                     fprintf(stderr, "failed to allocate culled index buffer\n");
                                     window_request_close(window);
@@ -888,17 +912,6 @@ int main(int argc, char **argv) {
                                 culled_indices = next_indices;
                                 culled_indices_capacity = active_index_count;
                             }
-                            MeshCullView view;
-                            mesh_cull_view_from_perspective(&view,
-                                                            cam_x,
-                                                            cam_y,
-                                                            cam_z,
-                                                            draw_cube.camera.near_plane,
-                                                            draw_cube.camera.far_plane,
-                                                            canvas_width,
-                                                            canvas_height,
-                                                            focal,
-                                                            &cam_basis);
                             MeshCullInstance inst = {
                                 .tx = draw_instance.model.translation_x,
                                 .ty = draw_instance.model.translation_y,
@@ -909,22 +922,24 @@ int main(int argc, char **argv) {
                             };
                             MeshCullResult cres = {0};
                             u32 visible_index_count = 0u;
-                            if (mesh_culler_collect_visible_indices(mesh_culler,
-                                                                    &view,
-                                                                    &inst,
-                                                                    culled_indices,
-                                                                    culled_indices_capacity,
-                                                                    &visible_index_count,
-                                                                    &cres)) {
+                            if (mesh_culler_collect_visible_indices_frame(mesh_culler,
+                                                                          &mesh_cull_frame,
+                                                                          &inst,
+                                                                          culled_indices,
+                                                                          culled_indices_capacity,
+                                                                          &visible_index_count,
+                                                                          &cres)) {
                                 frame_clusters_tested += cres.tested_clusters;
                                 frame_clusters_visible += cres.visible_clusters;
                                 frame_instance_triangles_drawn += cres.visible_triangles;
                                 if (visible_index_count == 0u) {
                                     continue;
                                 }
-                                draw_instance.indices = culled_indices;
-                                draw_instance.index_count = visible_index_count;
-                                draw_instance.index_type = BBR_INDEX_U32;
+                                if (!cres.draw_original_indices) {
+                                    draw_instance.indices = culled_indices;
+                                    draw_instance.index_count = visible_index_count;
+                                    draw_instance.index_type = BBR_INDEX_U32;
+                                }
                             }
                         } else {
                             frame_instance_triangles_drawn += active_triangle_count;
@@ -974,7 +989,7 @@ int main(int argc, char **argv) {
             window_debug_text_clear(window);
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(0), 0x00ffffffu, "ESC to quit");
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(1), 0x00ffffffu, "WASDQE move, click lock, MMB unlock");
-            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(2), 0x00ffffffu, "0 DebugTris 1 Cull 2 FrontFace 3 DepthTest 4 DepthWrite");
+            window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(2), 0x00ffffffu, "0 DebugTris 1 Cull 2 FrontFace 3 DepthTest 4 DepthWrite 5 MeshBVH");
             window_debug_text_printf(window,
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(3),
@@ -1033,7 +1048,9 @@ int main(int argc, char **argv) {
                                          8,
                                          WINDOW_DEBUG_TEXT_Y(10),
                                          0x00b0d0ffu,
-                                         "Cull: instance-sphere + mesh BVH | xform:%s",
+                                         "Cull: instance-sphere + mesh BVH:%s (%s) | xform:%s",
+                                         use_external_model && mesh_culler != NULL && mesh_bvh_enabled ? "ON" : "OFF",
+                                         mesh_culler_simd_level_name(),
                                          bbr_transform_simd_level_name());
                 window_debug_text_printf(window,
                                          8,
