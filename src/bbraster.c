@@ -76,8 +76,63 @@ static f32 bbr_interpolate_fragment_depth(const BBR_Context *ctx, f32 w0, f32 w1
 #if BBR_ENABLE_STAGE_TIMING
 enum { BBR_STAGE_TIME_SAMPLE_STRIDE = 1024u };
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define BBR_STAGE_HAVE_TSC 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+#else
+#define BBR_STAGE_HAVE_TSC 0
+#endif
+
+static f64 g_stage_ns_per_cycle = 0.0;
+
+static u64 bbr_stage_read_cycles(void) {
+#if BBR_STAGE_HAVE_TSC
+#if defined(_MSC_VER)
+    return (u64)__rdtsc();
+#else
+    return (u64)__builtin_ia32_rdtsc();
+#endif
+#else
+    return 0u;
+#endif
+}
+
+static void bbr_stage_timing_ensure_calibrated(void) {
+    if (g_stage_ns_per_cycle > 0.0) {
+        return;
+    }
+
+#if BBR_STAGE_HAVE_TSC
+    const f64 t0 = helpers_time_now_seconds();
+    const u64 c0 = bbr_stage_read_cycles();
+    const u64 c_target = c0 + 5000000u;
+    while (bbr_stage_read_cycles() < c_target) {
+        /* spin ~1-2 ms once at startup */
+    }
+    const f64 t1 = helpers_time_now_seconds();
+    const u64 c1 = bbr_stage_read_cycles();
+    const f64 dt = t1 - t0;
+    const u64 dc = (c1 > c0) ? (c1 - c0) : 1u;
+    if (dt > 1.0e-9) {
+        g_stage_ns_per_cycle = (dt * 1.0e9) / (f64)dc;
+        return;
+    }
+#endif
+    g_stage_ns_per_cycle = 0.3;
+}
+
 static bool bbr_stage_time_should_sample(u32 triangle_index) {
     return (triangle_index % BBR_STAGE_TIME_SAMPLE_STRIDE) == 0u;
+}
+
+static void bbr_stage_time_add_sampled_cycles(f64 *accum_ms, u64 elapsed_cycles) {
+    bbr_stage_timing_ensure_calibrated();
+    const f64 elapsed_ms = ((f64)elapsed_cycles * g_stage_ns_per_cycle) / 1.0e6;
+    *accum_ms += elapsed_ms * (f64)BBR_STAGE_TIME_SAMPLE_STRIDE;
 }
 
 static void bbr_stage_time_add_sampled(f64 *accum_ms, f64 elapsed_seconds) {
@@ -952,15 +1007,18 @@ typedef struct BBR_MeshDrawPass {
 } BBR_MeshDrawPass;
 
 /* Project, screen-cull, and rasterize one camera-space triangle. */
-static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass, const BBR_CameraVertex tri[3]) {
+static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass,
+                                           const BBR_CameraVertex tri[3],
+                                           bool stage_sample) {
     BBR_Context *ctx = pass->ctx;
     const BBR_DrawMesh3DDesc *draw = pass->draw;
 
 #if BBR_ENABLE_STAGE_TIMING
-    const bool sample_stage_time = bbr_stage_time_should_sample(pass->triangle_index);
-    f64 project_begin = 0.0;
-    if (sample_stage_time) {
-        project_begin = helpers_time_now_seconds();
+    u64 t_proj0 = 0u;
+    u64 t_proj1 = 0u;
+    u64 t_scrn1 = 0u;
+    if (stage_sample) {
+        t_proj0 = bbr_stage_read_cycles();
     }
 #endif
 
@@ -974,12 +1032,8 @@ static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass, const BBR_Cam
         tri_screen[vi].color_bgra8 = bbr_rgba8_to_bgra8(cv->color_rgba8);
     }
 #if BBR_ENABLE_STAGE_TIMING
-    if (sample_stage_time) {
-        bbr_stage_time_add_sampled(pass->stage_project_ms, helpers_time_now_seconds() - project_begin);
-    }
-    f64 screen_cull_begin = 0.0;
-    if (sample_stage_time) {
-        screen_cull_begin = helpers_time_now_seconds();
+    if (stage_sample) {
+        t_proj1 = bbr_stage_read_cycles();
     }
 #endif
 
@@ -994,39 +1048,38 @@ static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass, const BBR_Cam
                                      &screen_min_y,
                                      &screen_max_x,
                                      &screen_max_y);
-    if (bbr_screen_triangle_fully_outside(screen_min_x,
-                                           screen_min_y,
-                                           screen_max_x,
-                                           screen_max_y,
-                                           pass->clip_x0,
-                                           pass->clip_y0,
-                                           pass->clip_x1,
-                                           pass->clip_y1)) {
+    const bool screen_culled = bbr_screen_triangle_fully_outside(screen_min_x,
+                                                                  screen_min_y,
+                                                                  screen_max_x,
+                                                                  screen_max_y,
+                                                                  pass->clip_x0,
+                                                                  pass->clip_y0,
+                                                                  pass->clip_x1,
+                                                                  pass->clip_y1);
 #if BBR_ENABLE_STAGE_TIMING
-        if (sample_stage_time) {
-            bbr_stage_time_add_sampled(pass->stage_screen_cull_ms, helpers_time_now_seconds() - screen_cull_begin);
-        }
+    if (stage_sample) {
+        t_scrn1 = bbr_stage_read_cycles();
+        bbr_stage_time_add_sampled_cycles(pass->stage_project_ms, t_proj1 - t_proj0);
+        bbr_stage_time_add_sampled_cycles(pass->stage_screen_cull_ms, t_scrn1 - t_proj1);
+    }
 #endif
+    if (screen_culled) {
         ++ctx->stats.triangles_screen_culled;
         return BBR_OK;
     }
-#if BBR_ENABLE_STAGE_TIMING
-    if (sample_stage_time) {
-        bbr_stage_time_add_sampled(pass->stage_screen_cull_ms, helpers_time_now_seconds() - screen_cull_begin);
-    }
-#endif
 
     ++ctx->stats.triangles_submitted;
 #if BBR_ENABLE_STAGE_TIMING
-    f64 raster_begin = 0.0;
-    if (sample_stage_time) {
-        raster_begin = helpers_time_now_seconds();
+    u64 t_rast0 = 0u;
+    if (stage_sample) {
+        t_rast0 = bbr_stage_read_cycles();
     }
 #endif
     const BBR_Result tri_result = bbr_rasterize_triangle(ctx, &tri_screen[0], &tri_screen[1], &tri_screen[2]);
 #if BBR_ENABLE_STAGE_TIMING
-    if (sample_stage_time) {
-        bbr_stage_time_add_sampled(pass->stage_raster_ms, helpers_time_now_seconds() - raster_begin);
+    if (stage_sample) {
+        const u64 t_rast1 = bbr_stage_read_cycles();
+        bbr_stage_time_add_sampled_cycles(pass->stage_raster_ms, t_rast1 - t_rast0);
     }
 #endif
     return tri_result;
@@ -1048,6 +1101,12 @@ static BBR_Result bbr_process_mesh_triangle(BBR_Context *ctx,
     const bool all_in_front =
         (tri_camera[0].z >= near_plane && tri_camera[1].z >= near_plane && tri_camera[2].z >= near_plane);
 
+#if BBR_ENABLE_STAGE_TIMING
+    const bool stage_sample = bbr_stage_time_should_sample(mesh_pass->triangle_index);
+#else
+    const bool stage_sample = false;
+#endif
+
     if (all_in_front) {
         if (ctx->pipeline.debug_triangle_colors) {
             const u32 tri_color = bbr_debug_triangle_color_rgba8_from_indices(i0, i1, i2);
@@ -1055,21 +1114,21 @@ static BBR_Result bbr_process_mesh_triangle(BBR_Context *ctx,
             tri_camera[1].color_rgba8 = tri_color;
             tri_camera[2].color_rgba8 = tri_color;
         }
-        return bbr_draw_camera_triangle(mesh_pass, tri_camera);
+        return bbr_draw_camera_triangle(mesh_pass, tri_camera, stage_sample);
     }
 
     BBR_CameraVertex clipped_poly[4];
 #if BBR_ENABLE_STAGE_TIMING
-    const bool sample_stage_time = bbr_stage_time_should_sample(mesh_pass->triangle_index);
-    f64 near_clip_begin = 0.0;
-    if (sample_stage_time) {
-        near_clip_begin = helpers_time_now_seconds();
+    u64 near_clip0 = 0u;
+    if (stage_sample) {
+        near_clip0 = bbr_stage_read_cycles();
     }
 #endif
     const u32 clipped_count = bbr_clip_triangle_near_plane(tri_camera, near_plane, clipped_poly);
 #if BBR_ENABLE_STAGE_TIMING
-    if (sample_stage_time) {
-        bbr_stage_time_add_sampled(mesh_pass->stage_near_clip_ms, helpers_time_now_seconds() - near_clip_begin);
+    if (stage_sample) {
+        const u64 near_clip1 = bbr_stage_read_cycles();
+        bbr_stage_time_add_sampled_cycles(mesh_pass->stage_near_clip_ms, near_clip1 - near_clip0);
     }
 #endif
     if (clipped_count < 3u) {
@@ -1089,7 +1148,9 @@ static BBR_Result bbr_process_mesh_triangle(BBR_Context *ctx,
             clipped_poly[tri_i],
             clipped_poly[tri_i + 1u],
         };
-        const BBR_Result clip_result = bbr_draw_camera_triangle(mesh_pass, tri_work);
+        const BBR_Result clip_result = bbr_draw_camera_triangle(mesh_pass,
+                                                                tri_work,
+                                                                stage_sample && tri_i == 1u);
         if (clip_result != BBR_OK) {
             return clip_result;
         }
