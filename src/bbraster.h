@@ -14,7 +14,7 @@ extern "C" {
 
 /* Per-triangle stage timers are sampled; keep off in normal runs (QPC per tri is very costly). */
 #ifndef BBR_ENABLE_STAGE_TIMING
-#define BBR_ENABLE_STAGE_TIMING  1
+#define BBR_ENABLE_STAGE_TIMING 1
 #endif
 
 #define BBR_MAX_TEXTURE_SLOTS 8u
@@ -238,14 +238,9 @@ typedef struct BBR_FrameStats {
     u64 triangles_input;
     u64 triangles_frustum_culled;
     u64 triangles_screen_culled;
-    u64 triangles_hzb_tested;
-    u64 triangles_hzb_predicted_occluded;
-    u64 triangles_exact_occluded;
     u64 triangles_submitted;
     f64 stage_transform_cull_ms;
     f64 stage_near_clip_project_ms;
-    f64 stage_hzb_build_ms;
-    f64 stage_hzb_test_ms;
     f64 stage_raster_ms;
 } BBR_FrameStats;
 

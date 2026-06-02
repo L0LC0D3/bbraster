@@ -3,7 +3,7 @@
 #include "bbraster.h"
 #include "model_loader.h"
 #include "mesh_culler.h"
-
+#include "bbr_transform_internal.h"
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -63,8 +63,6 @@ typedef struct DrawInstance {
     f32 tx;
     f32 ty;
     f32 tz;
-    f32 sort_key;
-    bool visible;
 } DrawInstance;
 
 static ModelBounds compute_model_bounds(const BBR_Vertex3D *vertices, u32 vertex_count) {
@@ -128,181 +126,6 @@ static bool sphere_intersects_camera_frustum(f32 cam_x,
     return true;
 }
 
-static void occlusion_clear(f32 *depth, s32 width, s32 height) {
-    const s32 texel_count = width * height;
-    for (s32 i = 0; i < texel_count; ++i) {
-        depth[i] = 1.0f;
-    }
-}
-
-static void world_to_camera(f32 world_x,
-                            f32 world_y,
-                            f32 world_z,
-                            f32 cam_x,
-                            f32 cam_y,
-                            f32 cam_z,
-                            f32 right_x,
-                            f32 right_z,
-                            f32 up_x,
-                            f32 up_y,
-                            f32 up_z,
-                            f32 fwd_x,
-                            f32 fwd_y,
-                            f32 fwd_z,
-                            f32 *out_x,
-                            f32 *out_y,
-                            f32 *out_z) {
-    const f32 rel_x = world_x - cam_x;
-    const f32 rel_y = world_y - cam_y;
-    const f32 rel_z = world_z - cam_z;
-    *out_x = rel_x * right_x + rel_z * right_z;
-    *out_y = rel_x * up_x + rel_y * up_y + rel_z * up_z;
-    *out_z = rel_x * fwd_x + rel_y * fwd_y + rel_z * fwd_z;
-}
-
-static bool project_instance_aabb_to_occlusion_rect(const ModelBounds *bounds,
-                                                    f32 tx,
-                                                    f32 ty,
-                                                    f32 tz,
-                                                    f32 scale,
-                                                    f32 cam_x,
-                                                    f32 cam_y,
-                                                    f32 cam_z,
-                                                    f32 right_x,
-                                                    f32 right_z,
-                                                    f32 up_x,
-                                                    f32 up_y,
-                                                    f32 up_z,
-                                                    f32 fwd_x,
-                                                    f32 fwd_y,
-                                                    f32 fwd_z,
-                                                    f32 near_plane,
-                                                    f32 far_plane,
-                                                    f32 tan_half_x,
-                                                    f32 tan_half_y,
-                                                    s32 occlusion_width,
-                                                    s32 occlusion_height,
-                                                    s32 *out_x0,
-                                                    s32 *out_y0,
-                                                    s32 *out_x1,
-                                                    s32 *out_y1,
-                                                    f32 *out_near_depth,
-                                                    f32 *out_far_depth) {
-    const f32 min_x = bounds->min_x * scale + tx;
-    const f32 min_y = bounds->min_y * scale + ty;
-    const f32 min_z = bounds->min_z * scale + tz;
-    const f32 max_x = bounds->max_x * scale + tx;
-    const f32 max_y = bounds->max_y * scale + ty;
-    const f32 max_z = bounds->max_z * scale + tz;
-    const f32 corner_x[8] = {min_x, max_x, min_x, max_x, min_x, max_x, min_x, max_x};
-    const f32 corner_y[8] = {min_y, min_y, max_y, max_y, min_y, min_y, max_y, max_y};
-    const f32 corner_z[8] = {min_z, min_z, min_z, min_z, max_z, max_z, max_z, max_z};
-    f32 min_sx = (f32)occlusion_width;
-    f32 min_sy = (f32)occlusion_height;
-    f32 max_sx = 0.0f;
-    f32 max_sy = 0.0f;
-    f32 nearest_z = far_plane;
-    f32 farthest_z = near_plane;
-    bool has_projected = false;
-
-    for (u32 i = 0u; i < 8u; ++i) {
-        f32 cx, cy, cz;
-        world_to_camera(corner_x[i],
-                        corner_y[i],
-                        corner_z[i],
-                        cam_x,
-                        cam_y,
-                        cam_z,
-                        right_x,
-                        right_z,
-                        up_x,
-                        up_y,
-                        up_z,
-                        fwd_x,
-                        fwd_y,
-                        fwd_z,
-                        &cx,
-                        &cy,
-                        &cz);
-        if (cz <= near_plane || cz >= far_plane) {
-            continue;
-        }
-        const f32 ndc_x = cx / (cz * tan_half_x);
-        const f32 ndc_y = cy / (cz * tan_half_y);
-        const f32 sx = (ndc_x * 0.5f + 0.5f) * (f32)occlusion_width;
-        const f32 sy = (-ndc_y * 0.5f + 0.5f) * (f32)occlusion_height;
-        if (sx < min_sx) min_sx = sx;
-        if (sy < min_sy) min_sy = sy;
-        if (sx > max_sx) max_sx = sx;
-        if (sy > max_sy) max_sy = sy;
-        if (cz < nearest_z) nearest_z = cz;
-        if (cz > farthest_z) farthest_z = cz;
-        has_projected = true;
-    }
-    if (!has_projected) {
-        return false;
-    }
-
-    s32 x0 = (s32)floorf(min_sx);
-    s32 y0 = (s32)floorf(min_sy);
-    s32 x1 = (s32)ceilf(max_sx);
-    s32 y1 = (s32)ceilf(max_sy);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > occlusion_width) x1 = occlusion_width;
-    if (y1 > occlusion_height) y1 = occlusion_height;
-    if (x0 >= x1 || y0 >= y1) {
-        return false;
-    }
-
-    *out_x0 = x0;
-    *out_y0 = y0;
-    *out_x1 = x1;
-    *out_y1 = y1;
-    *out_near_depth = (nearest_z - near_plane) / (far_plane - near_plane);
-    if (*out_near_depth < 0.0f) *out_near_depth = 0.0f;
-    if (*out_near_depth > 1.0f) *out_near_depth = 1.0f;
-    *out_far_depth = (farthest_z - near_plane) / (far_plane - near_plane);
-    if (*out_far_depth < 0.0f) *out_far_depth = 0.0f;
-    if (*out_far_depth > 1.0f) *out_far_depth = 1.0f;
-    return true;
-}
-
-static bool occlusion_rect_fully_occluded(const f32 *depth,
-                                          s32 width,
-                                          s32 x0,
-                                          s32 y0,
-                                          s32 x1,
-                                          s32 y1,
-                                          f32 near_depth) {
-    const f32 eps = 1.0e-5f;
-    for (s32 y = y0; y < y1; ++y) {
-        const f32 *row = depth + (size_t)y * (size_t)width;
-        for (s32 x = x0; x < x1; ++x) {
-            if (near_depth <= row[x] + eps) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-static void occlusion_write_rect(f32 *depth,
-                                 s32 width,
-                                 s32 x0,
-                                 s32 y0,
-                                 s32 x1,
-                                 s32 y1,
-                                 f32 near_depth) {
-    for (s32 y = y0; y < y1; ++y) {
-        f32 *row = depth + (size_t)y * (size_t)width;
-        for (s32 x = x0; x < x1; ++x) {
-            if (near_depth < row[x]) {
-                row[x] = near_depth;
-            }
-        }
-    }
-}
 
 typedef struct DebugCameraParams {
     f32 x;
@@ -425,9 +248,6 @@ int main(int argc, char **argv) {
     s32 grid_rows = 3;
     DrawInstance *instance_buffer = NULL;
     u32 instance_buffer_capacity = 0u;
-    f32 *occlusion_depth = NULL;
-    s32 occlusion_width = 0;
-    s32 occlusion_height = 0;
     MeshCuller *mesh_culler = NULL;
     u32 *culled_indices = NULL;
     u32 culled_indices_capacity = 0u;
@@ -502,7 +322,6 @@ int main(int argc, char **argv) {
         }
     }
 
-
     /* Camera state in world space. */
     f32 cam_x = 2.0f;
     f32 cam_y = 0.0f;
@@ -572,7 +391,7 @@ int main(int argc, char **argv) {
     u32 frame_instance_total = 0u;
     u32 frame_instance_visible = 0u;
     u32 frame_instance_culled = 0u;
-    u32 frame_instance_triangles_tested = 0u;
+    u32 frame_instance_triangles_drawn = 0u;
     u32 frame_clusters_tested = 0u;
     u32 frame_clusters_visible = 0u;
     BBR_FrameStats frame_stats = {0};
@@ -702,18 +521,14 @@ int main(int argc, char **argv) {
                 free(canvas_depth);
                 free(debug_color);
                 free(debug_depth);
-                free(occlusion_depth);
                 canvas_color = NULL;
                 canvas_depth = NULL;
                 debug_color = NULL;
                 debug_depth = NULL;
-                occlusion_depth = NULL;
                 canvas_width = 0;
                 canvas_height = 0;
                 debug_width = 0;
                 debug_height = 0;
-                occlusion_width = 0;
-                occlusion_height = 0;
 
                 canvas_color = (u32 *)malloc((size_t)desired_canvas_width * (size_t)desired_canvas_height * sizeof(u32));
                 canvas_depth = (f32 *)malloc((size_t)desired_canvas_width * (size_t)desired_canvas_height * sizeof(f32));
@@ -723,22 +538,15 @@ int main(int argc, char **argv) {
                 if (debug_height < 1) debug_height = 1;
                 debug_color = (u32 *)malloc((size_t)debug_width * (size_t)debug_height * sizeof(u32));
                 debug_depth = (f32 *)malloc((size_t)debug_width * (size_t)debug_height * sizeof(f32));
-                occlusion_width = desired_canvas_width / 8;
-                occlusion_height = desired_canvas_height / 8;
-                if (occlusion_width < 1) occlusion_width = 1;
-                if (occlusion_height < 1) occlusion_height = 1;
-                occlusion_depth = (f32 *)malloc((size_t)occlusion_width * (size_t)occlusion_height * sizeof(f32));
-                if (canvas_color == NULL || canvas_depth == NULL || debug_color == NULL || debug_depth == NULL || occlusion_depth == NULL) {
+                if (canvas_color == NULL || canvas_depth == NULL || debug_color == NULL || debug_depth == NULL) {
                     free(canvas_color);
                     free(canvas_depth);
                     free(debug_color);
                     free(debug_depth);
-                    free(occlusion_depth);
                     canvas_color = NULL;
                     canvas_depth = NULL;
                     debug_color = NULL;
                     debug_depth = NULL;
-                    occlusion_depth = NULL;
                     fprintf(stderr, "failed to allocate canvas buffers\n");
                     window_request_close(window);
                     window_backbuffer_present(window);
@@ -863,7 +671,7 @@ int main(int argc, char **argv) {
                     frame_instance_total = (u32)grid_rows * (u32)grid_cols;
                     frame_instance_visible = 0u;
                     frame_instance_culled = 0u;
-                    frame_instance_triangles_tested = 0u;
+                    frame_instance_triangles_drawn = 0u;
                     frame_clusters_tested = 0u;
                     frame_clusters_visible = 0u;
                     memset(&frame_stats, 0, sizeof(frame_stats));
@@ -895,27 +703,12 @@ int main(int argc, char **argv) {
                     const f32 wall_target_w = 5.0f;
                     const f32 wall_target_h = 2.0f;
                     const f32 wall_target_t = 0.5f;
-                    const f32 wall_half_w = wall_target_w * 0.5f;
-                    const f32 wall_half_h = wall_target_h * 0.5f;
-                    const f32 wall_half_t = wall_target_t * 0.5f;
                     const f32 wall_src_extent_x = wall_bounds.max_x - wall_bounds.min_x;
                     const f32 wall_src_extent_y = wall_bounds.max_y - wall_bounds.min_y;
                     const f32 wall_src_extent_z = wall_bounds.max_z - wall_bounds.min_z;
                     const f32 wall_src_inv_x = (fabsf(wall_src_extent_x) > 1.0e-6f) ? (1.0f / wall_src_extent_x) : 0.0f;
                     const f32 wall_src_inv_y = (fabsf(wall_src_extent_y) > 1.0e-6f) ? (1.0f / wall_src_extent_y) : 0.0f;
                     const f32 wall_src_inv_z = (fabsf(wall_src_extent_z) > 1.0e-6f) ? (1.0f / wall_src_extent_z) : 0.0f;
-                    const ModelBounds wall_occluder_bounds = {
-                        .min_x = -wall_half_w,
-                        .min_y = -wall_half_h,
-                        .min_z = -wall_half_t,
-                        .max_x = wall_half_w,
-                        .max_y = wall_half_h,
-                        .max_z = wall_half_t,
-                        .center_x = 0.0f,
-                        .center_y = 0.0f,
-                        .center_z = 0.0f,
-                        .radius = sqrtf(wall_half_w * wall_half_w + wall_half_h * wall_half_h + wall_half_t * wall_half_t),
-                    };
 
                     if (wall_mesh_loaded) {
                         BBR_PipelineState wall_pipeline = pipeline;
@@ -997,120 +790,17 @@ int main(int argc, char **argv) {
                                 continue;
                             }
 
-                            DrawInstance instance = {
+                            const DrawInstance instance = {
                                 .tx = tx,
                                 .ty = ty,
                                 .tz = tz,
-                                .sort_key = center_cam_z,
-                                .visible = true,
                             };
                             instance_buffer[frame_instance_visible] = instance;
                             ++frame_instance_visible;
                         }
                     }
 
-                    /* Front-to-back instance order for conservative software occlusion. */
-                    for (u32 i = 1u; i < frame_instance_visible; ++i) {
-                        DrawInstance key = instance_buffer[i];
-                        u32 j = i;
-                        while (j > 0u && instance_buffer[j - 1u].sort_key > key.sort_key) {
-                            instance_buffer[j] = instance_buffer[j - 1u];
-                            --j;
-                        }
-                        instance_buffer[j] = key;
-                    }
-
-                    if (occlusion_depth != NULL && occlusion_width > 0 && occlusion_height > 0) {
-                        occlusion_clear(occlusion_depth, occlusion_width, occlusion_height);
-
-                        if (wall_mesh_loaded) {
-                            s32 wx0, wy0, wx1, wy1;
-                            f32 wnear;
-                            f32 wfar;
-                            if (project_instance_aabb_to_occlusion_rect(&wall_occluder_bounds,
-                                                                        wall_center_x,
-                                                                        wall_center_y,
-                                                                        wall_center_z,
-                                                                        1.0f,
-                                                                        cam_x,
-                                                                        cam_y,
-                                                                        cam_z,
-                                                                        right_x,
-                                                                        right_z,
-                                                                        up_x,
-                                                                        up_y,
-                                                                        up_z,
-                                                                        fwd_x,
-                                                                        fwd_y,
-                                                                        fwd_z,
-                                                                        draw_cube.camera.near_plane,
-                                                                        draw_cube.camera.far_plane,
-                                                                        tan_half_x,
-                                                                        tan_half_y,
-                                                                        occlusion_width,
-                                                                        occlusion_height,
-                                                                        &wx0,
-                                                                        &wy0,
-                                                                        &wx1,
-                                                                        &wy1,
-                                                                        &wnear,
-                                                                        &wfar)) {
-                                occlusion_write_rect(occlusion_depth, occlusion_width, wx0, wy0, wx1, wy1, wfar);
-                            }
-                        }
-
-                        for (u32 i = 0u; i < frame_instance_visible; ++i) {
-                            s32 x0, y0, x1, y1;
-                            f32 near_depth = 0.0f;
-                            f32 far_depth = 0.0f;
-                            if (!project_instance_aabb_to_occlusion_rect(&model_bounds,
-                                                                         instance_buffer[i].tx,
-                                                                         instance_buffer[i].ty,
-                                                                         instance_buffer[i].tz,
-                                                                         draw_cube.model.scale,
-                                                                         cam_x,
-                                                                         cam_y,
-                                                                         cam_z,
-                                                                         right_x,
-                                                                         right_z,
-                                                                         up_x,
-                                                                         up_y,
-                                                                         up_z,
-                                                                         fwd_x,
-                                                                         fwd_y,
-                                                                         fwd_z,
-                                                                         draw_cube.camera.near_plane,
-                                                                         draw_cube.camera.far_plane,
-                                                                         tan_half_x,
-                                                                         tan_half_y,
-                                                                         occlusion_width,
-                                                                         occlusion_height,
-                                                                         &x0,
-                                                                         &y0,
-                                                                         &x1,
-                                                                         &y1,
-                                                                         &near_depth,
-                                                                         &far_depth)) {
-                                instance_buffer[i].visible = false;
-                                ++frame_instance_culled;
-                                continue;
-                            }
-
-                            if (occlusion_rect_fully_occluded(occlusion_depth, occlusion_width, x0, y0, x1, y1, near_depth)) {
-                                instance_buffer[i].visible = false;
-                                ++frame_instance_culled;
-                                continue;
-                            }
-
-                            instance_buffer[i].visible = true;
-                            BBR_UNUSED(far_depth);
-                        }
-                    }
-
                     for (u32 i = 0u; i < frame_instance_visible; ++i) {
-                        if (!instance_buffer[i].visible) {
-                            continue;
-                        }
                         BBR_DrawMesh3DDesc draw_instance = draw_cube;
                         draw_instance.model.translation_x = instance_buffer[i].tx;
                         draw_instance.model.translation_y = instance_buffer[i].ty;
@@ -1164,7 +854,7 @@ int main(int argc, char **argv) {
                                                                     &cres)) {
                                 frame_clusters_tested += cres.tested_clusters;
                                 frame_clusters_visible += cres.visible_clusters;
-                                frame_instance_triangles_tested += cres.visible_triangles;
+                                frame_instance_triangles_drawn += cres.visible_triangles;
                                 if (visible_index_count == 0u) {
                                     continue;
                                 }
@@ -1173,7 +863,7 @@ int main(int argc, char **argv) {
                                 draw_instance.index_type = BBR_INDEX_U32;
                             }
                         } else {
-                            frame_instance_triangles_tested += active_triangle_count;
+                            frame_instance_triangles_drawn += active_triangle_count;
                         }
                         (void)bbr_draw_mesh_3d(raster, &draw_instance);
                     }
@@ -1234,7 +924,7 @@ int main(int argc, char **argv) {
                             .index_type = BBR_INDEX_U32,
                             .camera = {
                                 .x = cam_x,
-                                .y = cam_y + 8.0f,
+                                .y = cam_y + 16.0f,
                                 .z = cam_z,
                                 .yaw = 0.0f,
                                 .pitch = -1.45f,
@@ -1429,22 +1119,22 @@ int main(int argc, char **argv) {
                                          8,
                                          WINDOW_DEBUG_TEXT_Y(9),
                                          0x00ffb0b0u,
-                                         "Tri tested (cluster visible): %u",
-                                         (unsigned)frame_instance_triangles_tested);
+                                         "Tri drawn (cluster visible): %u",
+                                         (unsigned)frame_instance_triangles_drawn);
                 window_debug_text_printf(window,
                                          8,
                                          WINDOW_DEBUG_TEXT_Y(10),
                                          0x00b0d0ffu,
-                                         "Cull: instance-sphere + mesh BVH clusters");
+                                         "Cull: instance-sphere + mesh BVH | xform:%s",
+                                         bbr_transform_simd_level_name());
                 window_debug_text_printf(window,
                                          8,
                                          WINDOW_DEBUG_TEXT_Y(11),
                                          0x00b0ffc0u,
-                                         "Raster in:%u frust:%u scrn:%u hzb:%u sub:%u",
+                                         "Raster in:%u frust:%u scrn:%u sub:%u",
                                          (unsigned)frame_stats.triangles_input,
                                          (unsigned)frame_stats.triangles_frustum_culled,
                                          (unsigned)frame_stats.triangles_screen_culled,
-                                         (unsigned)frame_stats.triangles_hzb_predicted_occluded,
                                          (unsigned)frame_stats.triangles_submitted);
             }
             window_debug_text_printf(window,
@@ -1462,11 +1152,9 @@ int main(int argc, char **argv) {
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(13),
                                      0x00c0ffc0u,
-                                     "Stage ms~ xform:%.1f clip:%.1f hzbB:%.1f hzbT:%.1f rast:%.1f (sampled)",
+                                     "Stage ms~ xform:%.1f clip:%.1f rast:%.1f (sampled)",
                                      frame_stats.stage_transform_cull_ms,
                                      frame_stats.stage_near_clip_project_ms,
-                                     frame_stats.stage_hzb_build_ms,
-                                     frame_stats.stage_hzb_test_ms,
                                      frame_stats.stage_raster_ms);
 #endif
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(14), 0x00a0ff80u, "Main pass time: %.3f ms", main_pass_time_avg_ms);
@@ -1481,7 +1169,6 @@ int main(int argc, char **argv) {
 
     free(instance_buffer);
     free(culled_indices);
-    free(occlusion_depth);
     free(wall_draw_vertices);
     mesh_culler_destroy(mesh_culler);
     free(canvas_color);

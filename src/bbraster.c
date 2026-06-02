@@ -1,4 +1,5 @@
 #include "bbraster.h"
+#include "bbr_transform_internal.h"
 
 #if BBR_ENABLE_STAGE_TIMING
 #include "helpers.h"
@@ -15,36 +16,12 @@ typedef struct BBR_VertexDecoded {
     u32 color_bgra8;
 } BBR_VertexDecoded;
 
-typedef struct BBR_CameraVertex {
-    f32 x;
-    f32 y;
-    f32 z;
-    u32 color_rgba8;
-} BBR_CameraVertex;
-
-typedef struct BBR_ModelSpaceVertex {
-    f32 x;
-    f32 y;
-    f32 z;
-    u32 color_rgba8;
-} BBR_ModelSpaceVertex;
-
 typedef struct BBR_FrustumCullParams {
     f32 near_plane;
     f32 far_plane;
     f32 tan_half_x;
     f32 tan_half_y;
 } BBR_FrustumCullParams;
-
-typedef struct BBR_HZB {
-    f32 *max_depth;
-    u32 *level_offsets;
-    s32 width;
-    s32 height;
-    u32 level_count;
-    u32 texel_count;
-    bool valid;
-} BBR_HZB;
 
 struct BBR_Context {
     bool frame_active;
@@ -53,7 +30,6 @@ struct BBR_Context {
     BBR_ScissorRect scissor;
     BBR_PipelineState pipeline;
     const BBR_Texture2D *textures[BBR_MAX_TEXTURE_SLOTS];
-    BBR_HZB hzb;
     BBR_FrameStats stats;
     BBR_ModelSpaceVertex *model_space_verts;
     u32 model_space_verts_capacity;
@@ -62,7 +38,6 @@ struct BBR_Context {
     f32 model_space_scale;
     f32 model_space_yaw;
     f32 model_space_pitch;
-    bool hzb_refresh_pending;
     /* Set during bbr_draw_mesh_3d for perspective-correct depth in raster. */
     bool mesh_perspective_depth;
     f32 mesh_depth_near;
@@ -105,10 +80,6 @@ static bool bbr_stage_time_should_sample(u32 triangle_index) {
 
 static void bbr_stage_time_add_sampled(f64 *accum_ms, f64 elapsed_seconds) {
     *accum_ms += elapsed_seconds * 1000.0 * (f64)BBR_STAGE_TIME_SAMPLE_STRIDE;
-}
-
-static void bbr_stage_time_add_ms(f64 *accum_ms, f64 elapsed_seconds) {
-    *accum_ms += elapsed_seconds * 1000.0;
 }
 #endif
 
@@ -209,156 +180,6 @@ static u32 bbr_clip_triangle_near_plane(const BBR_CameraVertex tri[3],
     return out_count;
 }
 
-static u32 bbr_hzb_level_count_for_extent(s32 width, s32 height) {
-    u32 levels = 1u;
-    s32 w = width;
-    s32 h = height;
-    while (w > 1 || h > 1) {
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
-        ++levels;
-    }
-    return levels;
-}
-
-static bool bbr_hzb_ensure_capacity(BBR_Context *ctx, s32 width, s32 height) {
-    if (width <= 0 || height <= 0) {
-        return false;
-    }
-    const u32 levels = bbr_hzb_level_count_for_extent(width, height);
-    u32 texel_count = 0u;
-    s32 w = width;
-    s32 h = height;
-    for (u32 level = 0u; level < levels; ++level) {
-        if ((u64)texel_count + (u64)((u32)w * (u32)h) > (u64)UINT32_MAX) {
-            return false;
-        }
-        texel_count += (u32)w * (u32)h;
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
-    }
-
-    if (ctx->hzb.width == width &&
-        ctx->hzb.height == height &&
-        ctx->hzb.level_count == levels &&
-        ctx->hzb.max_depth != NULL &&
-        ctx->hzb.level_offsets != NULL) {
-        return true;
-    }
-
-    u32 *next_offsets = (u32 *)malloc((size_t)levels * sizeof(u32));
-    if (next_offsets == NULL) {
-        return false;
-    }
-    f32 *next_depth = (f32 *)malloc((size_t)texel_count * sizeof(f32));
-    if (next_depth == NULL) {
-        free(next_offsets);
-        return false;
-    }
-    free(ctx->hzb.level_offsets);
-    free(ctx->hzb.max_depth);
-
-    ctx->hzb.max_depth = next_depth;
-    ctx->hzb.level_offsets = next_offsets;
-    ctx->hzb.width = width;
-    ctx->hzb.height = height;
-    ctx->hzb.level_count = levels;
-    ctx->hzb.texel_count = texel_count;
-    ctx->hzb.valid = false;
-
-    u32 offset = 0u;
-    w = width;
-    h = height;
-    for (u32 level = 0u; level < levels; ++level) {
-        ctx->hzb.level_offsets[level] = offset;
-        offset += (u32)w * (u32)h;
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
-    }
-    return true;
-}
-
-static bool bbr_hzb_build_from_depth(BBR_Context *ctx) {
-    if (ctx->frame_target.depth.pixels == NULL ||
-        ctx->frame_target.depth.format != BBR_FORMAT_D32F ||
-        ctx->frame_target.depth.width <= 0 ||
-        ctx->frame_target.depth.height <= 0) {
-        return false;
-    }
-    const s32 width = ctx->frame_target.depth.width;
-    const s32 height = ctx->frame_target.depth.height;
-    if (!bbr_hzb_ensure_capacity(ctx, width, height)) {
-        return false;
-    }
-
-    f32 *hzb_data = ctx->hzb.max_depth;
-    const u32 level0_offset = ctx->hzb.level_offsets[0];
-    for (s32 y = 0; y < height; ++y) {
-        const u8 *src_row = (const u8 *)ctx->frame_target.depth.pixels + (size_t)y * (size_t)ctx->frame_target.depth.pitch_bytes;
-        const f32 *src = (const f32 *)src_row;
-        f32 *dst = hzb_data + level0_offset + (size_t)y * (size_t)width;
-        memcpy(dst, src, (size_t)width * sizeof(f32));
-    }
-
-    s32 src_w = width;
-    s32 src_h = height;
-    for (u32 level = 1u; level < ctx->hzb.level_count; ++level) {
-        const u32 src_offset = ctx->hzb.level_offsets[level - 1u];
-        const u32 dst_offset = ctx->hzb.level_offsets[level];
-        const s32 dst_w = (src_w + 1) / 2;
-        const s32 dst_h = (src_h + 1) / 2;
-
-        for (s32 y = 0; y < dst_h; ++y) {
-            for (s32 x = 0; x < dst_w; ++x) {
-                const s32 sx = x * 2;
-                const s32 sy = y * 2;
-                f32 max_d = hzb_data[src_offset + (u32)sy * (u32)src_w + (u32)sx];
-                if (sx + 1 < src_w) {
-                    const f32 d = hzb_data[src_offset + (u32)sy * (u32)src_w + (u32)(sx + 1)];
-                    if (d > max_d) max_d = d;
-                }
-                if (sy + 1 < src_h) {
-                    const f32 d = hzb_data[src_offset + (u32)(sy + 1) * (u32)src_w + (u32)sx];
-                    if (d > max_d) max_d = d;
-                    if (sx + 1 < src_w) {
-                        const f32 d2 = hzb_data[src_offset + (u32)(sy + 1) * (u32)src_w + (u32)(sx + 1)];
-                        if (d2 > max_d) max_d = d2;
-                    }
-                }
-                hzb_data[dst_offset + (u32)y * (u32)dst_w + (u32)x] = max_d;
-            }
-        }
-        src_w = dst_w;
-        src_h = dst_h;
-    }
-
-    ctx->hzb.valid = true;
-    ctx->hzb_refresh_pending = false;
-    return true;
-}
-
-static void bbr_hzb_invalidate(BBR_Context *ctx) {
-    ctx->hzb.valid = false;
-    ctx->hzb_refresh_pending = true;
-}
-
-static bool bbr_hzb_ensure_for_occlusion(BBR_Context *ctx, bool can_use_occlusion) {
-    if (!can_use_occlusion) {
-        return true;
-    }
-    if (ctx->hzb.valid) {
-        return true;
-    }
-    return bbr_hzb_build_from_depth(ctx);
-}
-
-static void bbr_hzb_after_draw_depth_writes(BBR_Context *ctx, bool can_use_occlusion, bool wrote_depth) {
-    if (!can_use_occlusion || !wrote_depth) {
-        return;
-    }
-    ctx->hzb_refresh_pending = true;
-    ctx->hzb.valid = false;
-}
 
 static bool bbr_ensure_model_space_cache(BBR_Context *ctx, u32 vertex_count) {
     if (vertex_count > ctx->model_space_verts_capacity) {
@@ -419,34 +240,6 @@ static bool bbr_build_model_space_cache(BBR_Context *ctx, const BBR_DrawMesh3DDe
     return true;
 }
 
-static void bbr_model_space_to_camera(const BBR_ModelSpaceVertex *src,
-                                      f32 translation_x,
-                                      f32 translation_y,
-                                      f32 translation_z,
-                                      f32 cam_x,
-                                      f32 cam_y,
-                                      f32 cam_z,
-                                      f32 right_x,
-                                      f32 right_z,
-                                      f32 up_x,
-                                      f32 up_y,
-                                      f32 up_z,
-                                      f32 fwd_x,
-                                      f32 fwd_y,
-                                      f32 fwd_z,
-                                      BBR_CameraVertex *out) {
-    const f32 world_x = src->x + translation_x;
-    const f32 world_y = src->y + translation_y;
-    const f32 world_z = src->z + translation_z;
-    const f32 rel_x = world_x - cam_x;
-    const f32 rel_y = world_y - cam_y;
-    const f32 rel_z = world_z - cam_z;
-    out->x = rel_x * right_x + rel_z * right_z;
-    out->y = rel_x * up_x + rel_y * up_y + rel_z * up_z;
-    out->z = rel_x * fwd_x + rel_y * fwd_y + rel_z * fwd_z;
-    out->color_rgba8 = src->color_rgba8;
-}
-
 static bool bbr_screen_triangle_fully_outside(s32 min_x, s32 min_y, s32 max_x, s32 max_y, s32 clip_x0, s32 clip_y0, s32 clip_x1, s32 clip_y1) {
     return (max_x <= clip_x0 || max_y <= clip_y0 || min_x >= clip_x1 || min_y >= clip_y1);
 }
@@ -457,8 +250,7 @@ static void bbr_screen_triangle_pixel_bounds(const BBR_VertexDecoded *v0,
                                              s32 *out_min_x,
                                              s32 *out_min_y,
                                              s32 *out_max_x,
-                                             s32 *out_max_y,
-                                             f32 *out_near_depth) {
+                                             s32 *out_max_y) {
     const f32 min_sx = fminf(v0->x, fminf(v1->x, v2->x));
     const f32 min_sy = fminf(v0->y, fminf(v1->y, v2->y));
     const f32 max_sx = fmaxf(v0->x, fmaxf(v1->x, v2->x));
@@ -467,152 +259,6 @@ static void bbr_screen_triangle_pixel_bounds(const BBR_VertexDecoded *v0,
     *out_min_y = (s32)floorf(min_sy);
     *out_max_x = (s32)ceilf(max_sx);
     *out_max_y = (s32)ceilf(max_sy);
-    *out_near_depth = fminf(v0->z, fminf(v1->z, v2->z));
-}
-
-enum { BBR_HZB_AABB_MAX_TILES = 4 };
-
-static void bbr_hzb_level_extent(s32 full_w, s32 full_h, u32 level, s32 *out_w, s32 *out_h) {
-    s32 w = full_w;
-    s32 h = full_h;
-    for (u32 i = 0u; i < level; ++i) {
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
-    }
-    *out_w = w;
-    *out_h = h;
-}
-
-static u32 bbr_hzb_pick_level(const BBR_HZB *hzb, s32 pixel_w, s32 pixel_h) {
-    u32 level = 0u;
-    while (level + 1u < hzb->level_count) {
-        const s32 tiles_w = (pixel_w + (1 << (s32)level) - 1) >> (s32)level;
-        const s32 tiles_h = (pixel_h + (1 << (s32)level) - 1) >> (s32)level;
-        if (tiles_w <= BBR_HZB_AABB_MAX_TILES && tiles_h <= BBR_HZB_AABB_MAX_TILES) {
-            break;
-        }
-        ++level;
-    }
-    return level;
-}
-
-/* Fast path: all on-screen vertices behind depth at their pixel (dense overlap). */
-static bool bbr_hzb_vertices_occluded(const BBR_Context *ctx,
-                                     const BBR_Vertex3D *v0,
-                                     const BBR_Vertex3D *v1,
-                                     const BBR_Vertex3D *v2) {
-    if (!ctx->hzb.valid || ctx->hzb.max_depth == NULL || ctx->hzb.level_offsets == NULL) {
-        return false;
-    }
-    const s32 width = ctx->hzb.width;
-    const s32 height = ctx->hzb.height;
-    if (width <= 0 || height <= 0) {
-        return false;
-    }
-
-    const u32 base = ctx->hzb.level_offsets[0];
-    const f32 *hzb = ctx->hzb.max_depth + base;
-    const f32 eps = 1.0e-5f;
-    const BBR_Vertex3D *verts[3] = {v0, v1, v2};
-
-    for (u32 i = 0u; i < 3u; ++i) {
-        const f32 sx = verts[i]->x;
-        const f32 sy = verts[i]->y;
-        if (sx < 0.0f || sy < 0.0f || sx >= (f32)width || sy >= (f32)height) {
-            return false;
-        }
-        const s32 px = (s32)floorf(sx);
-        const s32 py = (s32)floorf(sy);
-        const f32 buffer_depth = hzb[(u32)py * (u32)width + (u32)px];
-        if (verts[i]->z <= buffer_depth + eps) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-/* Returns true when the triangle's screen AABB is fully behind the HZB (LESS depth test). */
-static bool bbr_hzb_aabb_occluded(const BBR_Context *ctx,
-                                  s32 min_x,
-                                  s32 min_y,
-                                  s32 max_x,
-                                  s32 max_y,
-                                  f32 tri_near_depth) {
-    if (!ctx->hzb.valid || ctx->hzb.max_depth == NULL || ctx->hzb.level_offsets == NULL) {
-        return false;
-    }
-    const s32 width = ctx->hzb.width;
-    const s32 height = ctx->hzb.height;
-    if (width <= 0 || height <= 0 || max_x <= min_x || max_y <= min_y) {
-        return false;
-    }
-
-    if (min_x < 0) {
-        min_x = 0;
-    }
-    if (min_y < 0) {
-        min_y = 0;
-    }
-    if (max_x > width) {
-        max_x = width;
-    }
-    if (max_y > height) {
-        max_y = height;
-    }
-    if (max_x <= min_x || max_y <= min_y) {
-        return false;
-    }
-
-    const s32 pixel_w = max_x - min_x;
-    const s32 pixel_h = max_y - min_y;
-    const u32 level = bbr_hzb_pick_level(&ctx->hzb, pixel_w, pixel_h);
-    s32 level_w = 0;
-    s32 level_h = 0;
-    bbr_hzb_level_extent(width, height, level, &level_w, &level_h);
-    if (level_w <= 0 || level_h <= 0) {
-        return false;
-    }
-
-    const u32 offset = ctx->hzb.level_offsets[level];
-    const f32 *hzb = ctx->hzb.max_depth + offset;
-    const s32 tx0 = min_x >> (s32)level;
-    const s32 ty0 = min_y >> (s32)level;
-    const s32 tx1 = (max_x - 1) >> (s32)level;
-    const s32 ty1 = (max_y - 1) >> (s32)level;
-    const f32 eps = 1.0e-5f;
-
-    for (s32 ty = ty0; ty <= ty1; ++ty) {
-        if (ty < 0 || ty >= level_h) {
-            continue;
-        }
-        for (s32 tx = tx0; tx <= tx1; ++tx) {
-            if (tx < 0 || tx >= level_w) {
-                continue;
-            }
-            const f32 block_max_depth = hzb[(u32)ty * (u32)level_w + (u32)tx];
-            if (tri_near_depth <= block_max_depth + eps) {
-                return false;
-            }
-        }
-    }
-
-    return true;
-}
-
-static bool bbr_hzb_triangle_occluded(const BBR_Context *ctx,
-                                      s32 min_x,
-                                      s32 min_y,
-                                      s32 max_x,
-                                      s32 max_y,
-                                      f32 tri_near_depth,
-                                      const BBR_Vertex3D *v0,
-                                      const BBR_Vertex3D *v1,
-                                      const BBR_Vertex3D *v2) {
-    if (bbr_hzb_vertices_occluded(ctx, v0, v1, v2)) {
-        return true;
-    }
-    return bbr_hzb_aabb_occluded(ctx, min_x, min_y, max_x, max_y, tri_near_depth);
 }
 
 static bool bbr_is_supported_color_format(BBR_Format format) {
@@ -1026,6 +672,7 @@ BBR_Result bbr_create(BBR_Context **out_ctx, const BBR_CreateDesc *desc) {
     }
 
     ctx->pipeline = bbr_default_pipeline();
+    bbr_transform_runtime_init();
     *out_ctx = ctx;
     return BBR_OK;
 }
@@ -1034,8 +681,6 @@ void bbr_destroy(BBR_Context *ctx) {
     if (ctx == NULL) {
         return;
     }
-    free(ctx->hzb.max_depth);
-    free(ctx->hzb.level_offsets);
     free(ctx->model_space_verts);
     free(ctx);
 }
@@ -1091,7 +736,6 @@ BBR_Result bbr_begin_frame(BBR_Context *ctx, const BBR_FrameTarget *target) {
     ctx->scissor.width = target->color.width;
     ctx->scissor.height = target->color.height;
     ctx->frame_active = true;
-    bbr_hzb_invalidate(ctx);
     ctx->model_space_src_vertices = NULL;
     ctx->model_space_src_vertex_count = 0u;
     memset(&ctx->stats, 0, sizeof(ctx->stats));
@@ -1188,7 +832,6 @@ BBR_Result bbr_clear_depth(BBR_Context *ctx, f32 depth_value) {
             pixels[x] = depth_value;
         }
     }
-    bbr_hzb_invalidate(ctx);
     return BBR_OK;
 }
 
@@ -1225,13 +868,6 @@ BBR_Result bbr_draw_triangles(BBR_Context *ctx, const BBR_DrawTrianglesDesc *dra
         }
     }
 
-    bbr_hzb_after_draw_depth_writes(ctx,
-                                    ctx->pipeline.depth.test_enable &&
-                                        ctx->pipeline.depth.write_enable &&
-                                        ctx->pipeline.depth.compare_op == BBR_COMPARE_LESS &&
-                                        ctx->frame_target.depth.pixels != NULL &&
-                                        ctx->frame_target.depth.format == BBR_FORMAT_D32F,
-                                    true);
     return BBR_OK;
 }
 
@@ -1290,13 +926,156 @@ BBR_Result bbr_draw_indexed(BBR_Context *ctx, const BBR_DrawIndexedDesc *draw) {
         }
     }
 
-    bbr_hzb_after_draw_depth_writes(ctx,
-                                    ctx->pipeline.depth.test_enable &&
-                                        ctx->pipeline.depth.write_enable &&
-                                        ctx->pipeline.depth.compare_op == BBR_COMPARE_LESS &&
-                                        ctx->frame_target.depth.pixels != NULL &&
-                                        ctx->frame_target.depth.format == BBR_FORMAT_D32F,
-                                    true);
+    return BBR_OK;
+}
+
+typedef struct BBR_MeshDrawPass {
+    BBR_Context *ctx;
+    const BBR_DrawMesh3DDesc *draw;
+    f32 half_w;
+    f32 half_h;
+    f32 near_plane;
+    f32 far_plane;
+    s32 clip_x0;
+    s32 clip_y0;
+    s32 clip_x1;
+    s32 clip_y1;
+#if BBR_ENABLE_STAGE_TIMING
+    u32 triangle_index;
+    f64 *stage_near_clip_project_ms;
+    f64 *stage_raster_ms;
+#endif
+} BBR_MeshDrawPass;
+
+/* Project, screen-cull, and rasterize one camera-space triangle. */
+static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass, const BBR_CameraVertex tri[3]) {
+    BBR_Context *ctx = pass->ctx;
+    const BBR_DrawMesh3DDesc *draw = pass->draw;
+
+#if BBR_ENABLE_STAGE_TIMING
+    const bool sample_stage_time = bbr_stage_time_should_sample(pass->triangle_index);
+    f64 project_begin = 0.0;
+    if (sample_stage_time) {
+        project_begin = helpers_time_now_seconds();
+    }
+#endif
+
+    BBR_VertexDecoded tri_screen[3];
+    for (u32 vi = 0; vi < 3u; ++vi) {
+        const BBR_CameraVertex *cv = &tri[vi];
+        const f32 inv_z = 1.0f / cv->z;
+        tri_screen[vi].x = pass->half_w + cv->x * inv_z * draw->camera.focal_length;
+        tri_screen[vi].y = pass->half_h - cv->y * inv_z * draw->camera.focal_length;
+        tri_screen[vi].z = cv->z;
+        tri_screen[vi].color_bgra8 = bbr_rgba8_to_bgra8(cv->color_rgba8);
+    }
+#if BBR_ENABLE_STAGE_TIMING
+    if (sample_stage_time) {
+        bbr_stage_time_add_sampled(pass->stage_near_clip_project_ms, helpers_time_now_seconds() - project_begin);
+    }
+#endif
+
+    s32 screen_min_x = 0;
+    s32 screen_min_y = 0;
+    s32 screen_max_x = 0;
+    s32 screen_max_y = 0;
+    bbr_screen_triangle_pixel_bounds(&tri_screen[0],
+                                     &tri_screen[1],
+                                     &tri_screen[2],
+                                     &screen_min_x,
+                                     &screen_min_y,
+                                     &screen_max_x,
+                                     &screen_max_y);
+    if (bbr_screen_triangle_fully_outside(screen_min_x,
+                                           screen_min_y,
+                                           screen_max_x,
+                                           screen_max_y,
+                                           pass->clip_x0,
+                                           pass->clip_y0,
+                                           pass->clip_x1,
+                                           pass->clip_y1)) {
+        ++ctx->stats.triangles_screen_culled;
+        return BBR_OK;
+    }
+
+    ++ctx->stats.triangles_submitted;
+#if BBR_ENABLE_STAGE_TIMING
+    f64 raster_begin = 0.0;
+    if (sample_stage_time) {
+        raster_begin = helpers_time_now_seconds();
+    }
+#endif
+    const BBR_Result tri_result = bbr_rasterize_triangle(ctx, &tri_screen[0], &tri_screen[1], &tri_screen[2]);
+#if BBR_ENABLE_STAGE_TIMING
+    if (sample_stage_time) {
+        bbr_stage_time_add_sampled(pass->stage_raster_ms, helpers_time_now_seconds() - raster_begin);
+    }
+#endif
+    return tri_result;
+}
+
+static BBR_Result bbr_process_mesh_triangle(BBR_Context *ctx,
+                                            BBR_MeshDrawPass *mesh_pass,
+                                            const BBR_FrustumCullParams *frustum,
+                                            f32 near_plane,
+                                            u32 i0,
+                                            u32 i1,
+                                            u32 i2,
+                                            BBR_CameraVertex tri_camera[3]) {
+    if (bbr_triangle_trivially_culled_camera(tri_camera, frustum)) {
+        ++ctx->stats.triangles_frustum_culled;
+        return BBR_OK;
+    }
+
+    const bool all_in_front =
+        (tri_camera[0].z >= near_plane && tri_camera[1].z >= near_plane && tri_camera[2].z >= near_plane);
+
+    if (all_in_front) {
+        if (ctx->pipeline.debug_triangle_colors) {
+            const u32 tri_color = bbr_debug_triangle_color_rgba8_from_indices(i0, i1, i2);
+            tri_camera[0].color_rgba8 = tri_color;
+            tri_camera[1].color_rgba8 = tri_color;
+            tri_camera[2].color_rgba8 = tri_color;
+        }
+        return bbr_draw_camera_triangle(mesh_pass, tri_camera);
+    }
+
+    BBR_CameraVertex clipped_poly[4];
+#if BBR_ENABLE_STAGE_TIMING
+    const bool sample_stage_time = bbr_stage_time_should_sample(mesh_pass->triangle_index);
+    f64 near_clip_begin = 0.0;
+    if (sample_stage_time) {
+        near_clip_begin = helpers_time_now_seconds();
+    }
+#endif
+    const u32 clipped_count = bbr_clip_triangle_near_plane(tri_camera, near_plane, clipped_poly);
+#if BBR_ENABLE_STAGE_TIMING
+    if (sample_stage_time) {
+        bbr_stage_time_add_sampled(mesh_pass->stage_near_clip_project_ms, helpers_time_now_seconds() - near_clip_begin);
+    }
+#endif
+    if (clipped_count < 3u) {
+        ++ctx->stats.triangles_frustum_culled;
+        return BBR_OK;
+    }
+    if (ctx->pipeline.debug_triangle_colors) {
+        const u32 tri_color = bbr_debug_triangle_color_rgba8_from_indices(i0, i1, i2);
+        for (u32 clip_i = 0u; clip_i < clipped_count; ++clip_i) {
+            clipped_poly[clip_i].color_rgba8 = tri_color;
+        }
+    }
+
+    for (u32 tri_i = 1u; tri_i + 1u < clipped_count; ++tri_i) {
+        const BBR_CameraVertex tri_work[3] = {
+            clipped_poly[0],
+            clipped_poly[tri_i],
+            clipped_poly[tri_i + 1u],
+        };
+        const BBR_Result clip_result = bbr_draw_camera_triangle(mesh_pass, tri_work);
+        if (clip_result != BBR_OK) {
+            return clip_result;
+        }
+    }
     return BBR_OK;
 }
 
@@ -1327,12 +1106,6 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
     const f32 half_h = (f32)draw->target_height * 0.5f;
     const f32 near_plane = draw->camera.near_plane;
     const f32 far_plane = draw->camera.far_plane;
-    const BBR_FrustumCullParams frustum = {
-        .near_plane = near_plane,
-        .far_plane = far_plane,
-        .tan_half_x = half_w / draw->camera.focal_length,
-        .tan_half_y = half_h / draw->camera.focal_length,
-    };
     const f32 cam_cy = cosf(draw->camera.yaw);
     const f32 cam_sy = sinf(draw->camera.yaw);
     const f32 cam_cp = cosf(draw->camera.pitch);
@@ -1345,12 +1118,6 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
     const f32 up_x = -cam_sp * cam_sy;
     const f32 up_y = cam_cp;
     const f32 up_z = -cam_sp * cam_cy;
-    const bool can_use_occlusion =
-        ctx->pipeline.depth.test_enable &&
-        ctx->pipeline.depth.write_enable &&
-        ctx->pipeline.depth.compare_op == BBR_COMPARE_LESS &&
-        ctx->frame_target.depth.pixels != NULL &&
-        ctx->frame_target.depth.format == BBR_FORMAT_D32F;
 
     if (!bbr_build_model_space_cache(ctx, draw)) {
         return BBR_ERROR_OUT_OF_MEMORY;
@@ -1363,20 +1130,8 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
 #if BBR_ENABLE_STAGE_TIMING
     f64 stage_transform_cull_ms = 0.0;
     f64 stage_near_clip_project_ms = 0.0;
-    f64 stage_hzb_build_ms = 0.0;
-    f64 stage_hzb_test_ms = 0.0;
     f64 stage_raster_ms = 0.0;
-    if (can_use_occlusion && !ctx->hzb.valid) {
-        const f64 hzb_build_begin = helpers_time_now_seconds();
-        if (!bbr_hzb_ensure_for_occlusion(ctx, can_use_occlusion)) {
-            return BBR_ERROR_OUT_OF_MEMORY;
-        }
-        bbr_stage_time_add_ms(&stage_hzb_build_ms, helpers_time_now_seconds() - hzb_build_begin);
-    } else
 #endif
-    if (!bbr_hzb_ensure_for_occlusion(ctx, can_use_occlusion)) {
-        return BBR_ERROR_OUT_OF_MEMORY;
-    }
 
     const BBR_ModelSpaceVertex *const model_verts = ctx->model_space_verts;
     const f32 translation_x = draw->model.translation_x;
@@ -1385,23 +1140,60 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
     const f32 cam_x = draw->camera.x;
     const f32 cam_y = draw->camera.y;
     const f32 cam_z = draw->camera.z;
-    bool wrote_depth = false;
     s32 clip_x0 = 0;
     s32 clip_y0 = 0;
     s32 clip_x1 = draw->target_width;
     s32 clip_y1 = draw->target_height;
     bbr_compute_effective_rect(ctx, &clip_x0, &clip_y0, &clip_x1, &clip_y1);
 
-    for (u32 i = 0; i < draw->index_count; i += 3u) {
+    const BBR_FrustumCullParams frustum = {
+        .near_plane = near_plane,
+        .far_plane = far_plane,
+        .tan_half_x = half_w / draw->camera.focal_length,
+        .tan_half_y = half_h / draw->camera.focal_length,
+    };
+
+    BBR_MeshDrawPass mesh_pass = {
+        .ctx = ctx,
+        .draw = draw,
+        .half_w = half_w,
+        .half_h = half_h,
+        .near_plane = near_plane,
+        .far_plane = far_plane,
+        .clip_x0 = clip_x0,
+        .clip_y0 = clip_y0,
+        .clip_x1 = clip_x1,
+        .clip_y1 = clip_y1,
 #if BBR_ENABLE_STAGE_TIMING
-        const u32 triangle_index = i / 3u;
-        const bool sample_stage_time = bbr_stage_time_should_sample(triangle_index);
-        f64 transform_begin = 0.0;
-        if (sample_stage_time) {
-            transform_begin = helpers_time_now_seconds();
-        }
+        .stage_near_clip_project_ms = &stage_near_clip_project_ms,
+        .stage_raster_ms = &stage_raster_ms,
 #endif
-        ++ctx->stats.triangles_input;
+    };
+
+    BBR_CameraTransform camera_xf;
+    bbr_camera_transform_build(&camera_xf,
+                               translation_x,
+                               translation_y,
+                               translation_z,
+                               cam_x,
+                               cam_y,
+                               cam_z,
+                               right_x,
+                               right_z,
+                               up_x,
+                               up_y,
+                               up_z,
+                               fwd_x,
+                               fwd_y,
+                               fwd_z);
+    const BBR_TransformTrianglesFn transform_tris = bbr_transform_triangles_fn();
+
+    u32 batch_indices[BBR_TRANSFORM_BATCH_TRIANGLES * 3u];
+    BBR_CameraVertex batch_camera[BBR_TRANSFORM_BATCH_TRIANGLES * 3u];
+    u32 batch_triangle_count = 0u;
+    u32 batch_base_triangle = 0u;
+
+    for (u32 i = 0; i < draw->index_count; i += 3u) {
         u32 i0 = 0u;
         u32 i1 = 0u;
         u32 i2 = 0u;
@@ -1422,224 +1214,62 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
             return BBR_ERROR_INVALID_ARGUMENT;
         }
 
-        BBR_CameraVertex tri_camera[3];
-        bbr_model_space_to_camera(&model_verts[i0],
-                                  translation_x,
-                                  translation_y,
-                                  translation_z,
-                                  cam_x,
-                                  cam_y,
-                                  cam_z,
-                                  right_x,
-                                  right_z,
-                                  up_x,
-                                  up_y,
-                                  up_z,
-                                  fwd_x,
-                                  fwd_y,
-                                  fwd_z,
-                                  &tri_camera[0]);
-        bbr_model_space_to_camera(&model_verts[i1],
-                                  translation_x,
-                                  translation_y,
-                                  translation_z,
-                                  cam_x,
-                                  cam_y,
-                                  cam_z,
-                                  right_x,
-                                  right_z,
-                                  up_x,
-                                  up_y,
-                                  up_z,
-                                  fwd_x,
-                                  fwd_y,
-                                  fwd_z,
-                                  &tri_camera[1]);
-        bbr_model_space_to_camera(&model_verts[i2],
-                                  translation_x,
-                                  translation_y,
-                                  translation_z,
-                                  cam_x,
-                                  cam_y,
-                                  cam_z,
-                                  right_x,
-                                  right_z,
-                                  up_x,
-                                  up_y,
-                                  up_z,
-                                  fwd_x,
-                                  fwd_y,
-                                  fwd_z,
-                                  &tri_camera[2]);
+        const u32 batch_slot = batch_triangle_count * 3u;
+        batch_indices[batch_slot + 0u] = i0;
+        batch_indices[batch_slot + 1u] = i1;
+        batch_indices[batch_slot + 2u] = i2;
+        ++batch_triangle_count;
 
-        if (bbr_triangle_trivially_culled_camera(tri_camera, &frustum)) {
-#if BBR_ENABLE_STAGE_TIMING
-            if (sample_stage_time) {
-                bbr_stage_time_add_sampled(&stage_transform_cull_ms, helpers_time_now_seconds() - transform_begin);
-            }
-#endif
-            ++ctx->stats.triangles_frustum_culled;
+        const bool batch_full = (batch_triangle_count == BBR_TRANSFORM_BATCH_TRIANGLES);
+        const bool last_triangle = (i + 3u >= draw->index_count);
+        if (!batch_full && !last_triangle) {
             continue;
         }
+
 #if BBR_ENABLE_STAGE_TIMING
-        if (sample_stage_time) {
-            bbr_stage_time_add_sampled(&stage_transform_cull_ms, helpers_time_now_seconds() - transform_begin);
+        const bool sample_batch_time = bbr_stage_time_should_sample(batch_base_triangle);
+        f64 transform_begin = 0.0;
+        if (sample_batch_time) {
+            transform_begin = helpers_time_now_seconds();
+        }
+#endif
+        transform_tris(&camera_xf, model_verts, batch_indices, batch_triangle_count, batch_camera);
+#if BBR_ENABLE_STAGE_TIMING
+        if (sample_batch_time) {
+            const f64 transform_elapsed = helpers_time_now_seconds() - transform_begin;
+            bbr_stage_time_add_sampled(&stage_transform_cull_ms,
+                                       transform_elapsed / (f64)batch_triangle_count);
         }
 #endif
 
-        BBR_CameraVertex clipped_poly[4];
-        u32 clipped_count = 3u;
+        for (u32 b = 0u; b < batch_triangle_count; ++b) {
+            const u32 *tri_idx = &batch_indices[b * 3u];
+            BBR_CameraVertex *tri_camera = &batch_camera[b * 3u];
 #if BBR_ENABLE_STAGE_TIMING
-        f64 near_clip_begin = 0.0;
-        if (sample_stage_time) {
-            near_clip_begin = helpers_time_now_seconds();
-        }
+            mesh_pass.triangle_index = batch_base_triangle + b;
 #endif
-        bool need_near_clip = (tri_camera[0].z < near_plane || tri_camera[1].z < near_plane || tri_camera[2].z < near_plane);
-        if (need_near_clip) {
-            clipped_count = bbr_clip_triangle_near_plane(tri_camera, near_plane, clipped_poly);
-            if (clipped_count < 3u) {
-#if BBR_ENABLE_STAGE_TIMING
-                if (sample_stage_time) {
-                    bbr_stage_time_add_sampled(&stage_near_clip_project_ms, helpers_time_now_seconds() - near_clip_begin);
-                }
-#endif
-                ++ctx->stats.triangles_frustum_culled;
-                continue;
-            }
-        } else {
-            memcpy(clipped_poly, tri_camera, 3u * sizeof(BBR_CameraVertex));
-        }
-        if (ctx->pipeline.debug_triangle_colors) {
-            const u32 tri_color = bbr_debug_triangle_color_rgba8_from_indices(i0, i1, i2);
-            for (u32 clip_i = 0u; clip_i < clipped_count; ++clip_i) {
-                clipped_poly[clip_i].color_rgba8 = tri_color;
-            }
-        }
-#if BBR_ENABLE_STAGE_TIMING
-        if (sample_stage_time) {
-            bbr_stage_time_add_sampled(&stage_near_clip_project_ms, helpers_time_now_seconds() - near_clip_begin);
-        }
-#endif
-
-        for (u32 tri_i = 1u; tri_i + 1u < clipped_count; ++tri_i) {
-#if BBR_ENABLE_STAGE_TIMING
-            f64 project_begin = 0.0;
-            if (sample_stage_time) {
-                project_begin = helpers_time_now_seconds();
-            }
-#endif
-            const BBR_CameraVertex tri_work[3] = {
-                clipped_poly[0],
-                clipped_poly[tri_i],
-                clipped_poly[tri_i + 1u]
-            };
-            BBR_VertexDecoded tri_screen[3];
-            BBR_Vertex3D tri_depth[3];
-            for (u32 vi = 0; vi < 3u; ++vi) {
-                const BBR_CameraVertex *cv = &tri_work[vi];
-                const f32 inv_z = 1.0f / cv->z;
-                tri_screen[vi].x = half_w + cv->x * inv_z * draw->camera.focal_length;
-                tri_screen[vi].y = half_h - cv->y * inv_z * draw->camera.focal_length;
-                tri_screen[vi].z = cv->z;
-                tri_screen[vi].color_bgra8 = bbr_rgba8_to_bgra8(cv->color_rgba8);
-                tri_depth[vi].x = tri_screen[vi].x;
-                tri_depth[vi].y = tri_screen[vi].y;
-                tri_depth[vi].z = bbr_linearize_camera_depth(cv->z, near_plane, far_plane);
-                tri_depth[vi].color_rgba8 = cv->color_rgba8;
-            }
-#if BBR_ENABLE_STAGE_TIMING
-            if (sample_stage_time) {
-                bbr_stage_time_add_sampled(&stage_near_clip_project_ms, helpers_time_now_seconds() - project_begin);
-            }
-#endif
-
-            s32 screen_min_x = 0;
-            s32 screen_min_y = 0;
-            s32 screen_max_x = 0;
-            s32 screen_max_y = 0;
-            f32 screen_near_depth = 0.0f;
-            bbr_screen_triangle_pixel_bounds(&tri_screen[0],
-                                             &tri_screen[1],
-                                             &tri_screen[2],
-                                             &screen_min_x,
-                                             &screen_min_y,
-                                             &screen_max_x,
-                                             &screen_max_y,
-                                             &screen_near_depth);
-            screen_near_depth = fminf(tri_depth[0].z, fminf(tri_depth[1].z, tri_depth[2].z));
-            if (bbr_screen_triangle_fully_outside(screen_min_x,
-                                                  screen_min_y,
-                                                  screen_max_x,
-                                                  screen_max_y,
-                                                  clip_x0,
-                                                  clip_y0,
-                                                  clip_x1,
-                                                  clip_y1)) {
-                ++ctx->stats.triangles_screen_culled;
-                continue;
-            }
-
-            if (can_use_occlusion) {
-                ++ctx->stats.triangles_hzb_tested;
-#if BBR_ENABLE_STAGE_TIMING
-                f64 hzb_test_begin = 0.0;
-                if (sample_stage_time) {
-                    hzb_test_begin = helpers_time_now_seconds();
-                }
-#endif
-                if (bbr_hzb_triangle_occluded(ctx,
-                                                screen_min_x,
-                                                screen_min_y,
-                                                screen_max_x,
-                                                screen_max_y,
-                                                screen_near_depth,
-                                                &tri_depth[0],
-                                                &tri_depth[1],
-                                                &tri_depth[2])) {
-#if BBR_ENABLE_STAGE_TIMING
-                    if (sample_stage_time) {
-                        bbr_stage_time_add_sampled(&stage_hzb_test_ms, helpers_time_now_seconds() - hzb_test_begin);
-                    }
-#endif
-                    ++ctx->stats.triangles_hzb_predicted_occluded;
-                    ++ctx->stats.triangles_exact_occluded;
-                    continue;
-                }
-#if BBR_ENABLE_STAGE_TIMING
-                if (sample_stage_time) {
-                    bbr_stage_time_add_sampled(&stage_hzb_test_ms, helpers_time_now_seconds() - hzb_test_begin);
-                }
-#endif
-            }
-
-            ++ctx->stats.triangles_submitted;
-            wrote_depth = true;
-#if BBR_ENABLE_STAGE_TIMING
-            f64 raster_begin = 0.0;
-            if (sample_stage_time) {
-                raster_begin = helpers_time_now_seconds();
-            }
-#endif
-            const BBR_Result tri_result = bbr_rasterize_triangle(ctx, &tri_screen[0], &tri_screen[1], &tri_screen[2]);
-#if BBR_ENABLE_STAGE_TIMING
-            if (sample_stage_time) {
-                bbr_stage_time_add_sampled(&stage_raster_ms, helpers_time_now_seconds() - raster_begin);
-            }
-#endif
+            ++ctx->stats.triangles_input;
+            const BBR_Result tri_result = bbr_process_mesh_triangle(ctx,
+                                                                    &mesh_pass,
+                                                                    &frustum,
+                                                                    near_plane,
+                                                                    tri_idx[0],
+                                                                    tri_idx[1],
+                                                                    tri_idx[2],
+                                                                    tri_camera);
             if (tri_result != BBR_OK) {
                 return tri_result;
             }
         }
+
+        batch_base_triangle += batch_triangle_count;
+        batch_triangle_count = 0u;
     }
 #if BBR_ENABLE_STAGE_TIMING
     ctx->stats.stage_transform_cull_ms += stage_transform_cull_ms;
     ctx->stats.stage_near_clip_project_ms += stage_near_clip_project_ms;
-    ctx->stats.stage_hzb_build_ms += stage_hzb_build_ms;
-    ctx->stats.stage_hzb_test_ms += stage_hzb_test_ms;
     ctx->stats.stage_raster_ms += stage_raster_ms;
 #endif
-    bbr_hzb_after_draw_depth_writes(ctx, can_use_occlusion, wrote_depth);
     ctx->mesh_perspective_depth = false;
     return BBR_OK;
 }
