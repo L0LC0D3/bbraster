@@ -114,6 +114,50 @@ static void bbr_hiz_build_mip_level(const f32 *src,
     }
 }
 
+static void bbr_hiz_rebuild_mips(BBR_HiZ *hiz) {
+    for (s32 mip = 1; mip < hiz->mip_count; ++mip) {
+        const BBR_HiZMipLevel *src_level = &hiz->mips[mip - 1];
+        const BBR_HiZMipLevel *dst_level = &hiz->mips[mip];
+        bbr_hiz_build_mip_level(hiz->levels + src_level->offset,
+                                src_level->width,
+                                src_level->height,
+                                hiz->levels + dst_level->offset,
+                                dst_level->width,
+                                dst_level->height);
+    }
+}
+
+static f32 bbr_hiz_downsample_block_max(const f32 *full_depth,
+                                        s32 full_pitch_floats,
+                                        s32 fx0,
+                                        s32 fy0,
+                                        s32 fx1,
+                                        s32 fy1) {
+    f32 max_depth = full_depth[(size_t)fy0 * (size_t)full_pitch_floats + (size_t)fx0];
+    const f32 d01 = full_depth[(size_t)fy0 * (size_t)full_pitch_floats + (size_t)fx1];
+    const f32 d10 = full_depth[(size_t)fy1 * (size_t)full_pitch_floats + (size_t)fx0];
+    const f32 d11 = full_depth[(size_t)fy1 * (size_t)full_pitch_floats + (size_t)fx1];
+    if (d01 > max_depth) {
+        max_depth = d01;
+    }
+    if (d10 > max_depth) {
+        max_depth = d10;
+    }
+    if (d11 > max_depth) {
+        max_depth = d11;
+    }
+    return max_depth;
+}
+
+void bbr_hiz_reset(BBR_HiZ *hiz) {
+    if (hiz == NULL || hiz->levels == NULL) {
+        return;
+    }
+    for (u32 i = 0u; i < hiz->levels_float_count; ++i) {
+        hiz->levels[i] = 1.0f;
+    }
+}
+
 bool bbr_hiz_create(BBR_HiZ **out, const BBR_HiZDesc *desc) {
     if (out == NULL || desc == NULL || desc->full_width <= 0 || desc->full_height <= 0) {
         return false;
@@ -198,34 +242,90 @@ void bbr_hiz_update_from_depth(BBR_HiZ *hiz, const f32 *full_depth, s32 full_pit
             const s32 fy0 = y * 2;
             const s32 fx1 = (fx0 + 1 < hiz->full_width) ? (fx0 + 1) : fx0;
             const s32 fy1 = (fy0 + 1 < hiz->full_height) ? (fy0 + 1) : fy0;
-
-            f32 max_depth = full_depth[(size_t)fy0 * (size_t)full_pitch_floats + (size_t)fx0];
-            const f32 d01 = full_depth[(size_t)fy0 * (size_t)full_pitch_floats + (size_t)fx1];
-            const f32 d10 = full_depth[(size_t)fy1 * (size_t)full_pitch_floats + (size_t)fx0];
-            const f32 d11 = full_depth[(size_t)fy1 * (size_t)full_pitch_floats + (size_t)fx1];
-            if (d01 > max_depth) {
-                max_depth = d01;
-            }
-            if (d10 > max_depth) {
-                max_depth = d10;
-            }
-            if (d11 > max_depth) {
-                max_depth = d11;
-            }
-            base[(size_t)y * (size_t)hiz->hiz_width + (size_t)x] = max_depth;
+            base[(size_t)y * (size_t)hiz->hiz_width + (size_t)x] =
+                bbr_hiz_downsample_block_max(full_depth, full_pitch_floats, fx0, fy0, fx1, fy1);
         }
     }
 
-    for (s32 mip = 1; mip < hiz->mip_count; ++mip) {
-        const BBR_HiZMipLevel *src_level = &hiz->mips[mip - 1];
-        const BBR_HiZMipLevel *dst_level = &hiz->mips[mip];
-        bbr_hiz_build_mip_level(hiz->levels + src_level->offset,
-                                src_level->width,
-                                src_level->height,
-                                hiz->levels + dst_level->offset,
-                                dst_level->width,
-                                dst_level->height);
+    bbr_hiz_rebuild_mips(hiz);
+}
+
+void bbr_hiz_update_from_depth_rect(BBR_HiZ *hiz,
+                                    const f32 *full_depth,
+                                    s32 full_pitch_floats,
+                                    s32 rect_min_x,
+                                    s32 rect_min_y,
+                                    s32 rect_max_x,
+                                    s32 rect_max_y) {
+    if (hiz == NULL || full_depth == NULL || full_pitch_floats <= 0) {
+        return;
     }
+    if (rect_min_x >= rect_max_x || rect_min_y >= rect_max_y) {
+        return;
+    }
+
+    if (rect_min_x < 0) {
+        rect_min_x = 0;
+    }
+    if (rect_min_y < 0) {
+        rect_min_y = 0;
+    }
+    if (rect_max_x > hiz->full_width) {
+        rect_max_x = hiz->full_width;
+    }
+    if (rect_max_y > hiz->full_height) {
+        rect_max_y = hiz->full_height;
+    }
+    if (rect_min_x >= rect_max_x || rect_min_y >= rect_max_y) {
+        return;
+    }
+
+    const s32 rect_w = rect_max_x - rect_min_x;
+    const s32 rect_h = rect_max_y - rect_min_y;
+    if (rect_w >= hiz->full_width && rect_h >= hiz->full_height) {
+        bbr_hiz_update_from_depth(hiz, full_depth, full_pitch_floats);
+        return;
+    }
+
+    s32 fx0 = rect_min_x & ~1;
+    s32 fy0 = rect_min_y & ~1;
+    s32 fx1 = rect_max_x;
+    s32 fy1 = rect_max_y;
+    if ((fx1 & 1) != 0) {
+        ++fx1;
+    }
+    if ((fy1 & 1) != 0) {
+        ++fy1;
+    }
+    if (fx1 > hiz->full_width) {
+        fx1 = hiz->full_width;
+    }
+    if (fy1 > hiz->full_height) {
+        fy1 = hiz->full_height;
+    }
+
+    const s32 hiz_x0 = fx0 / 2;
+    const s32 hiz_y0 = fy0 / 2;
+    const s32 hiz_x1 = (fx1 + 1) / 2;
+    const s32 hiz_y1 = (fy1 + 1) / 2;
+
+    f32 *base = hiz->levels + hiz->mips[0].offset;
+    for (s32 hy = hiz_y0; hy < hiz_y1; ++hy) {
+        for (s32 hx = hiz_x0; hx < hiz_x1; ++hx) {
+            const s32 block_fx0 = hx * 2;
+            const s32 block_fy0 = hy * 2;
+            const s32 block_fx1 = (block_fx0 + 1 < hiz->full_width) ? (block_fx0 + 1) : block_fx0;
+            const s32 block_fy1 = (block_fy0 + 1 < hiz->full_height) ? (block_fy0 + 1) : block_fy0;
+            base[(size_t)hy * (size_t)hiz->hiz_width + (size_t)hx] = bbr_hiz_downsample_block_max(full_depth,
+                                                                                                  full_pitch_floats,
+                                                                                                  block_fx0,
+                                                                                                  block_fy0,
+                                                                                                  block_fx1,
+                                                                                                  block_fy1);
+        }
+    }
+
+    bbr_hiz_rebuild_mips(hiz);
 }
 
 bool bbr_hiz_test_rect(const BBR_HiZ *hiz,

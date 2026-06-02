@@ -49,7 +49,33 @@ bool mesh_cull_project_cluster_bounds(const MeshCullFrameCtx *frame,
                                       s32 viewport_height,
                                       f32 focal_length,
                                       MeshCullScreenBounds *out_bounds) {
-    if (frame == NULL || instance == NULL || cluster == NULL || out_bounds == NULL) {
+    return mesh_cull_project_aabb_bounds(frame,
+                                         instance,
+                                         cluster->min_x,
+                                         cluster->min_y,
+                                         cluster->min_z,
+                                         cluster->max_x,
+                                         cluster->max_y,
+                                         cluster->max_z,
+                                         viewport_width,
+                                         viewport_height,
+                                         focal_length,
+                                         out_bounds);
+}
+
+bool mesh_cull_project_aabb_bounds(const MeshCullFrameCtx *frame,
+                                   const MeshCullInstanceCtx *instance,
+                                   f32 min_x,
+                                   f32 min_y,
+                                   f32 min_z,
+                                   f32 max_x,
+                                   f32 max_y,
+                                   f32 max_z,
+                                   s32 viewport_width,
+                                   s32 viewport_height,
+                                   f32 focal_length,
+                                   MeshCullScreenBounds *out_bounds) {
+    if (frame == NULL || instance == NULL || out_bounds == NULL) {
         return false;
     }
     if (viewport_width <= 0 || viewport_height <= 0 || focal_length <= 0.0f) {
@@ -57,16 +83,16 @@ bool mesh_cull_project_cluster_bounds(const MeshCullFrameCtx *frame,
     }
 
     const f32 corners_x[8] = {
-        cluster->min_x, cluster->max_x, cluster->max_x, cluster->min_x,
-        cluster->min_x, cluster->max_x, cluster->max_x, cluster->min_x,
+        min_x, max_x, max_x, min_x,
+        min_x, max_x, max_x, min_x,
     };
     const f32 corners_y[8] = {
-        cluster->min_y, cluster->min_y, cluster->max_y, cluster->max_y,
-        cluster->min_y, cluster->min_y, cluster->max_y, cluster->max_y,
+        min_y, min_y, max_y, max_y,
+        min_y, min_y, max_y, max_y,
     };
     const f32 corners_z[8] = {
-        cluster->min_z, cluster->min_z, cluster->min_z, cluster->min_z,
-        cluster->max_z, cluster->max_z, cluster->max_z, cluster->max_z,
+        min_z, min_z, min_z, min_z,
+        max_z, max_z, max_z, max_z,
     };
 
     const f32 half_w = (f32)viewport_width * 0.5f;

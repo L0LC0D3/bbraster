@@ -25,6 +25,19 @@ bool mesh_cull_project_cluster_bounds(const MeshCullFrameCtx *frame,
                                     f32 focal_length,
                                     MeshCullScreenBounds *out_bounds);
 
+bool mesh_cull_project_aabb_bounds(const MeshCullFrameCtx *frame,
+                                   const MeshCullInstanceCtx *instance,
+                                   f32 min_x,
+                                   f32 min_y,
+                                   f32 min_z,
+                                   f32 max_x,
+                                   f32 max_y,
+                                   f32 max_z,
+                                   s32 viewport_width,
+                                   s32 viewport_height,
+                                   f32 focal_length,
+                                   MeshCullScreenBounds *out_bounds);
+
 /*
  * Append cluster indices when frustum-visible and not Hi-Z occluded.
  * Returns false on output buffer overflow.

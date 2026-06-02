@@ -5,6 +5,7 @@
 #include "model_loader.h"
 #include "mesh_culler.h"
 #include "bbr_hiz.h"
+#include "mesh_cull_hiz.h"
 #include "bbr_simd_internal.h"
 #include <math.h>
 #include <stdlib.h>
@@ -67,15 +68,125 @@ static int draw_instance_cmp_front_to_back(const void *a, const void *b) {
     return 0;
 }
 
-static void hiz_update_timed(BBR_HiZ *hiz,
-                           const f32 *full_depth,
-                           s32 full_pitch_floats,
-                           f64 *out_build_ms,
-                           u32 *out_update_count) {
+#define HIZ_UPDATE_INSTANCE_INTERVAL 4u
+
+typedef struct HizBatchState {
+    bool dirty;
+    s32 min_x;
+    s32 min_y;
+    s32 max_x;
+    s32 max_y;
+    u32 pending_instances;
+} HizBatchState;
+
+static void hiz_batch_reset(HizBatchState *batch) {
+    batch->dirty = false;
+    batch->min_x = 0;
+    batch->min_y = 0;
+    batch->max_x = 0;
+    batch->max_y = 0;
+    batch->pending_instances = 0u;
+}
+
+static void hiz_batch_extend_rect(HizBatchState *batch, s32 min_x, s32 min_y, s32 max_x, s32 max_y) {
+    if (min_x >= max_x || min_y >= max_y) {
+        return;
+    }
+    if (!batch->dirty) {
+        batch->min_x = min_x;
+        batch->min_y = min_y;
+        batch->max_x = max_x;
+        batch->max_y = max_y;
+        batch->dirty = true;
+    } else {
+        if (min_x < batch->min_x) {
+            batch->min_x = min_x;
+        }
+        if (min_y < batch->min_y) {
+            batch->min_y = min_y;
+        }
+        if (max_x > batch->max_x) {
+            batch->max_x = max_x;
+        }
+        if (max_y > batch->max_y) {
+            batch->max_y = max_y;
+        }
+    }
+}
+
+static void hiz_flush_rect_timed(BBR_HiZ *hiz,
+                                 const f32 *full_depth,
+                                 s32 full_pitch_floats,
+                                 s32 rect_min_x,
+                                 s32 rect_min_y,
+                                 s32 rect_max_x,
+                                 s32 rect_max_y,
+                                 f64 *out_build_ms,
+                                 u32 *out_update_count) {
     const f64 t0 = helpers_time_now_seconds();
-    bbr_hiz_update_from_depth(hiz, full_depth, full_pitch_floats);
+    bbr_hiz_update_from_depth_rect(hiz, full_depth, full_pitch_floats, rect_min_x, rect_min_y, rect_max_x, rect_max_y);
     *out_build_ms += (helpers_time_now_seconds() - t0) * 1000.0;
     ++*out_update_count;
+}
+
+static void hiz_batch_flush(HizBatchState *batch,
+                          BBR_HiZ *hiz,
+                          const f32 *full_depth,
+                          s32 full_pitch_floats,
+                          f64 *out_build_ms,
+                          u32 *out_update_count) {
+    if (!batch->dirty) {
+        return;
+    }
+    hiz_flush_rect_timed(hiz,
+                         full_depth,
+                         full_pitch_floats,
+                         batch->min_x,
+                         batch->min_y,
+                         batch->max_x,
+                         batch->max_y,
+                         out_build_ms,
+                         out_update_count);
+    hiz_batch_reset(batch);
+}
+
+static void hiz_track_instance_draw(HizBatchState *batch,
+                                    const MeshCullFrame *frame,
+                                    const MeshCullInstance *instance,
+                                    f32 bounds_min_x,
+                                    f32 bounds_min_y,
+                                    f32 bounds_min_z,
+                                    f32 bounds_max_x,
+                                    f32 bounds_max_y,
+                                    f32 bounds_max_z,
+                                    s32 viewport_width,
+                                    s32 viewport_height,
+                                    f32 focal_length) {
+    MeshCullInstanceCtx instance_ctx;
+    mesh_cull_instance_ctx_from_instance(instance, &instance_ctx);
+    MeshCullScreenBounds screen_bounds;
+    ++batch->pending_instances;
+    if (mesh_cull_project_aabb_bounds(frame,
+                                      &instance_ctx,
+                                      bounds_min_x,
+                                      bounds_min_y,
+                                      bounds_min_z,
+                                      bounds_max_x,
+                                      bounds_max_y,
+                                      bounds_max_z,
+                                      viewport_width,
+                                      viewport_height,
+                                      focal_length,
+                                      &screen_bounds) &&
+        screen_bounds.valid) {
+        hiz_batch_extend_rect(batch,
+                              screen_bounds.min_x,
+                              screen_bounds.min_y,
+                              screen_bounds.max_x,
+                              screen_bounds.max_y);
+    } else {
+        hiz_batch_extend_rect(batch, 0, 0, viewport_width, viewport_height);
+    }
 }
 
 typedef struct DebugCameraParams {
@@ -365,8 +476,6 @@ int main(int argc, char **argv) {
     bool use_external_model = false;
     const char *external_model_path = NULL;
     BBR_ModelMesh external_mesh = {0};
-    BBR_ModelMesh wall_mesh = {0};
-    bool wall_mesh_loaded = false;
     BBR_ModelMesh tonnel_mesh = {0};
     bool tonnel_mesh_loaded = false;
     u32 external_first_nonwhite_color = 0xffffffffu;
@@ -419,16 +528,6 @@ int main(int argc, char **argv) {
     const u32 active_index_count = use_external_model ? external_mesh.index_count : BBR_ARRAY_COUNT(k_cube_indices_u32);
     const u32 active_triangle_count = active_index_count / 3u;
     const BBR_ModelBounds model_bounds = model_compute_bounds(active_vertices, active_vertex_count);
-    BBR_ModelBounds wall_bounds = {0};
-    BBR_Vertex3D *wall_draw_vertices = NULL;
-    wall_mesh_loaded = try_load_model_mesh(".\\models\\cube.obj", "wall", &wall_mesh, &wall_bounds);
-    if (wall_mesh_loaded) {
-        wall_draw_vertices = (BBR_Vertex3D *)malloc((size_t)wall_mesh.vertex_count * sizeof(BBR_Vertex3D));
-        if (wall_draw_vertices == NULL) {
-            fprintf(stderr, "failed to allocate wall draw buffer\n");
-            wall_mesh_loaded = false;
-        }
-    }
     BBR_ModelBounds tonnel_bounds = {0};
     tonnel_mesh_loaded = try_load_model_mesh(".\\models\\tonnel1.obj", "tonnel", &tonnel_mesh, &tonnel_bounds);
     mesh_culler_runtime_init();
@@ -438,7 +537,7 @@ int main(int argc, char **argv) {
             .vertex_count = active_vertex_count,
             .indices_u32 = active_indices_u32,
             .index_count = active_index_count,
-            .cluster_triangle_count = 128u,
+            .cluster_triangle_count = 256u,
         };
         if (!mesh_culler_build(&mesh_culler, &cdesc)) {
             fprintf(stderr, "failed to build mesh culler\n");
@@ -821,11 +920,27 @@ int main(int argc, char **argv) {
                     memset(&frame_stats, 0, sizeof(frame_stats));
 
                     if (mesh_hiz != NULL && mesh_hiz_enabled && pipeline.depth.test_enable) {
-                        hiz_update_timed(mesh_hiz,
-                                         canvas_depth,
-                                         canvas_width,
-                                         &frame_hiz_build_ms,
-                                         &frame_hiz_update_count);
+                        bbr_hiz_reset(mesh_hiz);
+                    }
+
+                    MeshCullView mesh_cull_view;
+                    MeshCullFrame mesh_cull_frame;
+                    HizBatchState hiz_batch;
+                    hiz_batch_reset(&hiz_batch);
+                    const bool use_mesh_bvh = mesh_bvh_enabled && mesh_culler != NULL;
+                    const bool use_mesh_hiz = mesh_hiz_enabled && use_mesh_bvh && mesh_hiz != NULL && pipeline.depth.test_enable;
+                    if (use_mesh_bvh) {
+                        mesh_cull_view_from_perspective(&mesh_cull_view,
+                                                        cam_x,
+                                                        cam_y,
+                                                        cam_z,
+                                                        draw_cube.camera.near_plane,
+                                                        draw_cube.camera.far_plane,
+                                                        canvas_width,
+                                                        canvas_height,
+                                                        focal,
+                                                        &cam_basis);
+                        mesh_cull_frame_from_view(&mesh_cull_view, &mesh_cull_frame);
                     }
 
                     if (frame_instance_total > instance_buffer_capacity) {
@@ -845,62 +960,53 @@ int main(int argc, char **argv) {
                     const f32 model_center_x_local = model_bounds.center_x * draw_cube.model.scale;
                     const f32 model_center_y_local = model_bounds.center_y * draw_cube.model.scale;
                     const f32 model_center_z_local = model_bounds.center_z * draw_cube.model.scale;
-                    const f32 wall_center_x = (half_cols + 1.5f) * spacing;
-                    const f32 wall_center_y = 0.0f;
-                    const f32 wall_center_z = 0.0f;
-                    const f32 wall_target_w = 5.0f;
-                    const f32 wall_target_h = 2.0f;
-                    const f32 wall_target_t = 0.5f;
-                    const f32 wall_src_extent_x = wall_bounds.max_x - wall_bounds.min_x;
-                    const f32 wall_src_extent_y = wall_bounds.max_y - wall_bounds.min_y;
-                    const f32 wall_src_extent_z = wall_bounds.max_z - wall_bounds.min_z;
-                    const f32 wall_src_inv_x = (fabsf(wall_src_extent_x) > 1.0e-6f) ? (1.0f / wall_src_extent_x) : 0.0f;
-                    const f32 wall_src_inv_y = (fabsf(wall_src_extent_y) > 1.0e-6f) ? (1.0f / wall_src_extent_y) : 0.0f;
-                    const f32 wall_src_inv_z = (fabsf(wall_src_extent_z) > 1.0e-6f) ? (1.0f / wall_src_extent_z) : 0.0f;
-
-                    if (wall_mesh_loaded) {
-                        BBR_PipelineState wall_pipeline = pipeline;
-                        wall_pipeline.cull_mode = BBR_CULL_NONE;
-                        (void)bbr_set_pipeline(raster, &wall_pipeline);
-
-                        for (u32 wi = 0u; wi < wall_mesh.vertex_count; ++wi) {
-                            const BBR_Vertex3D *src = &wall_mesh.vertices[wi];
-                            BBR_Vertex3D *dst = &wall_draw_vertices[wi];
-                            const f32 nx = (src->x - wall_bounds.center_x) * wall_src_inv_x;
-                            const f32 ny = (src->y - wall_bounds.center_y) * wall_src_inv_y;
-                            const f32 nz = (src->z - wall_bounds.center_z) * wall_src_inv_z;
-                            dst->x = wall_center_x + nx * wall_target_w;
-                            dst->y = wall_center_y + ny * wall_target_h;
-                            dst->z = wall_center_z + nz * wall_target_t;
-                            dst->color_rgba8 = 0xffffffffu;
-                        }
-
-                        BBR_DrawMesh3DDesc draw_wall;
-                        draw_mesh_desc_from_template(&draw_wall, &draw_cube, &wall_mesh);
-                        draw_wall.vertices = wall_draw_vertices;
-                        draw_mesh_desc_set_model(&draw_wall, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-                        // (void)bbr_draw_mesh_3d(raster, &draw_wall);
-
-                        (void)bbr_set_pipeline(raster, &pipeline);
-                    }
 
                     if (tonnel_mesh_loaded) {
                         BBR_DrawMesh3DDesc draw_tonnel;
                         draw_mesh_desc_from_template(&draw_tonnel, &draw_cube, &tonnel_mesh);
                         draw_mesh_desc_set_model(&draw_tonnel,
-                                                 -tonnel_bounds.center_x,
+                                                 -tonnel_bounds.center_x - 10,
                                                  -tonnel_bounds.center_y,
-                                                 -tonnel_bounds.center_z,
+                                                 -tonnel_bounds.center_z + 10,
                                                  1.0f,
                                                  0.0f,
                                                  0.0f);
                         (void)bbr_draw_mesh_3d(raster, &draw_tonnel);
-                        if (mesh_hiz != NULL && mesh_hiz_enabled && pipeline.depth.test_enable) {
-                            hiz_update_timed(mesh_hiz,
-                                             canvas_depth,
-                                             canvas_width,
-                                             &frame_hiz_build_ms,
-                                             &frame_hiz_update_count);
+                        if (mesh_hiz != NULL && mesh_hiz_enabled && pipeline.depth.test_enable && use_mesh_bvh) {
+                            MeshCullInstance tonnel_inst = {
+                                .tx = -tonnel_bounds.center_x,
+                                .ty = -tonnel_bounds.center_y,
+                                .tz = -tonnel_bounds.center_z,
+                                .scale = 1.0f,
+                                .yaw = 0.0f,
+                                .pitch = 0.0f,
+                            };
+                            MeshCullScreenBounds tonnel_screen;
+                            MeshCullInstanceCtx tonnel_inst_ctx;
+                            mesh_cull_instance_ctx_from_instance(&tonnel_inst, &tonnel_inst_ctx);
+                            if (mesh_cull_project_aabb_bounds(&mesh_cull_frame,
+                                                              &tonnel_inst_ctx,
+                                                              tonnel_bounds.min_x,
+                                                              tonnel_bounds.min_y,
+                                                              tonnel_bounds.min_z,
+                                                              tonnel_bounds.max_x,
+                                                              tonnel_bounds.max_y,
+                                                              tonnel_bounds.max_z,
+                                                              canvas_width,
+                                                              canvas_height,
+                                                              focal,
+                                                              &tonnel_screen) &&
+                                tonnel_screen.valid) {
+                                hiz_flush_rect_timed(mesh_hiz,
+                                                     canvas_depth,
+                                                     canvas_width,
+                                                     tonnel_screen.min_x,
+                                                     tonnel_screen.min_y,
+                                                     tonnel_screen.max_x,
+                                                     tonnel_screen.max_y,
+                                                     &frame_hiz_build_ms,
+                                                     &frame_hiz_update_count);
+                            }
                         }
                     }
 
@@ -952,24 +1058,6 @@ int main(int argc, char **argv) {
                               (size_t)frame_instance_visible,
                               sizeof(DrawInstance),
                               draw_instance_cmp_front_to_back);
-                    }
-
-                    MeshCullView mesh_cull_view;
-                    MeshCullFrame mesh_cull_frame;
-                    const bool use_mesh_bvh = mesh_bvh_enabled && mesh_culler != NULL;
-                    const bool use_mesh_hiz = mesh_hiz_enabled && use_mesh_bvh && mesh_hiz != NULL && pipeline.depth.test_enable;
-                    if (use_mesh_bvh) {
-                        mesh_cull_view_from_perspective(&mesh_cull_view,
-                                                        cam_x,
-                                                        cam_y,
-                                                        cam_z,
-                                                        draw_cube.camera.near_plane,
-                                                        draw_cube.camera.far_plane,
-                                                        canvas_width,
-                                                        canvas_height,
-                                                        focal,
-                                                        &cam_basis);
-                        mesh_cull_frame_from_view(&mesh_cull_view, &mesh_cull_frame);
                     }
 
                     for (u32 i = 0u; i < frame_instance_visible; ++i) {
@@ -1043,12 +1131,43 @@ int main(int argc, char **argv) {
                         }
                         (void)bbr_draw_mesh_3d(raster, &draw_instance);
                         if (use_mesh_hiz) {
-                            hiz_update_timed(mesh_hiz,
-                                             canvas_depth,
-                                             canvas_width,
-                                             &frame_hiz_build_ms,
-                                             &frame_hiz_update_count);
+                            MeshCullInstance inst = {
+                                .tx = draw_instance.model.translation_x,
+                                .ty = draw_instance.model.translation_y,
+                                .tz = draw_instance.model.translation_z,
+                                .scale = draw_instance.model.scale,
+                                .yaw = draw_instance.model.yaw,
+                                .pitch = draw_instance.model.pitch,
+                            };
+                            hiz_track_instance_draw(&hiz_batch,
+                                                    &mesh_cull_frame,
+                                                    &inst,
+                                                    model_bounds.min_x,
+                                                    model_bounds.min_y,
+                                                    model_bounds.min_z,
+                                                    model_bounds.max_x,
+                                                    model_bounds.max_y,
+                                                    model_bounds.max_z,
+                                                    canvas_width,
+                                                    canvas_height,
+                                                    focal);
+                            if (hiz_batch.pending_instances >= HIZ_UPDATE_INSTANCE_INTERVAL) {
+                                hiz_batch_flush(&hiz_batch,
+                                                mesh_hiz,
+                                                canvas_depth,
+                                                canvas_width,
+                                                &frame_hiz_build_ms,
+                                                &frame_hiz_update_count);
+                            }
                         }
+                    }
+                    if (use_mesh_hiz) {
+                        hiz_batch_flush(&hiz_batch,
+                                        mesh_hiz,
+                                        canvas_depth,
+                                        canvas_width,
+                                        &frame_hiz_build_ms,
+                                        &frame_hiz_update_count);
                     }
                     (void)bbr_get_frame_stats(raster, &frame_stats);
                 }
@@ -1211,14 +1330,12 @@ int main(int argc, char **argv) {
 
     free(instance_buffer);
     free(culled_indices);
-    free(wall_draw_vertices);
     mesh_culler_destroy(mesh_culler);
     bbr_hiz_destroy(mesh_hiz);
     free(canvas_color);
     free(canvas_depth);
     free(debug_color);
     free(debug_depth);
-    model_free(&wall_mesh);
     model_free(&tonnel_mesh);
     model_free(&external_mesh);
     bbr_destroy(raster);

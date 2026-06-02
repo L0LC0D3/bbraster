@@ -21,6 +21,22 @@ void bbr_hiz_destroy(BBR_HiZ *hiz);
 void bbr_hiz_update_from_depth(BBR_HiZ *hiz, const f32 *full_depth, s32 full_pitch_floats);
 
 /*
+ * Rebuild only the quarter-res base level and mips for a full-res screen region.
+ * Rect is [min, max) in full-res pixel coordinates. Falls back to a full update when
+ * the rect covers the entire target.
+ */
+void bbr_hiz_update_from_depth_rect(BBR_HiZ *hiz,
+                                    const f32 *full_depth,
+                                    s32 full_pitch_floats,
+                                    s32 rect_min_x,
+                                    s32 rect_min_y,
+                                    s32 rect_max_x,
+                                    s32 rect_max_y);
+
+/* Reset all pyramid texels to far depth (matches a cleared D32F buffer). */
+void bbr_hiz_reset(BBR_HiZ *hiz);
+
+/*
  * Test whether a cluster screen rect is visible against the Hi-Z pyramid.
  * Rect is in full-res pixel coordinates [min, max) with origin at top-left.
  * Returns true when the cluster is NOT occluded (should be drawn).
