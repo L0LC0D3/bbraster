@@ -537,7 +537,7 @@ int main(int argc, char **argv) {
             .vertex_count = active_vertex_count,
             .indices_u32 = active_indices_u32,
             .index_count = active_index_count,
-            .cluster_triangle_count = 256u,
+            .cluster_triangle_count = 4096u,
         };
         if (!mesh_culler_build(&mesh_culler, &cdesc)) {
             fprintf(stderr, "failed to build mesh culler\n");
@@ -545,9 +545,9 @@ int main(int argc, char **argv) {
     }
 
     /* Camera state in world space. */
-    f32 cam_x = 0.0f;
+    f32 cam_x = -35.0f;
     f32 cam_y = 0.0f;
-    f32 cam_z = 16.0f;
+    f32 cam_z = 40.0f;
     f64 cam_yaw = 0.0;
     f64 cam_pitch = 0.0;
 
