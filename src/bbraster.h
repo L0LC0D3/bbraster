@@ -240,7 +240,9 @@ typedef struct BBR_FrameStats {
     u64 triangles_screen_culled;
     u64 triangles_submitted;
     f64 stage_transform_cull_ms;
-    f64 stage_near_clip_project_ms;
+    f64 stage_near_clip_ms;
+    f64 stage_project_ms;
+    f64 stage_screen_cull_ms;
     f64 stage_raster_ms;
 } BBR_FrameStats;
 

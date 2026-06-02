@@ -944,7 +944,9 @@ typedef struct BBR_MeshDrawPass {
     s32 clip_y1;
 #if BBR_ENABLE_STAGE_TIMING
     u32 triangle_index;
-    f64 *stage_near_clip_project_ms;
+    f64 *stage_near_clip_ms;
+    f64 *stage_project_ms;
+    f64 *stage_screen_cull_ms;
     f64 *stage_raster_ms;
 #endif
 } BBR_MeshDrawPass;
@@ -973,7 +975,11 @@ static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass, const BBR_Cam
     }
 #if BBR_ENABLE_STAGE_TIMING
     if (sample_stage_time) {
-        bbr_stage_time_add_sampled(pass->stage_near_clip_project_ms, helpers_time_now_seconds() - project_begin);
+        bbr_stage_time_add_sampled(pass->stage_project_ms, helpers_time_now_seconds() - project_begin);
+    }
+    f64 screen_cull_begin = 0.0;
+    if (sample_stage_time) {
+        screen_cull_begin = helpers_time_now_seconds();
     }
 #endif
 
@@ -996,9 +1002,19 @@ static BBR_Result bbr_draw_camera_triangle(BBR_MeshDrawPass *pass, const BBR_Cam
                                            pass->clip_y0,
                                            pass->clip_x1,
                                            pass->clip_y1)) {
+#if BBR_ENABLE_STAGE_TIMING
+        if (sample_stage_time) {
+            bbr_stage_time_add_sampled(pass->stage_screen_cull_ms, helpers_time_now_seconds() - screen_cull_begin);
+        }
+#endif
         ++ctx->stats.triangles_screen_culled;
         return BBR_OK;
     }
+#if BBR_ENABLE_STAGE_TIMING
+    if (sample_stage_time) {
+        bbr_stage_time_add_sampled(pass->stage_screen_cull_ms, helpers_time_now_seconds() - screen_cull_begin);
+    }
+#endif
 
     ++ctx->stats.triangles_submitted;
 #if BBR_ENABLE_STAGE_TIMING
@@ -1053,7 +1069,7 @@ static BBR_Result bbr_process_mesh_triangle(BBR_Context *ctx,
     const u32 clipped_count = bbr_clip_triangle_near_plane(tri_camera, near_plane, clipped_poly);
 #if BBR_ENABLE_STAGE_TIMING
     if (sample_stage_time) {
-        bbr_stage_time_add_sampled(mesh_pass->stage_near_clip_project_ms, helpers_time_now_seconds() - near_clip_begin);
+        bbr_stage_time_add_sampled(mesh_pass->stage_near_clip_ms, helpers_time_now_seconds() - near_clip_begin);
     }
 #endif
     if (clipped_count < 3u) {
@@ -1129,7 +1145,9 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
 
 #if BBR_ENABLE_STAGE_TIMING
     f64 stage_transform_cull_ms = 0.0;
-    f64 stage_near_clip_project_ms = 0.0;
+    f64 stage_near_clip_ms = 0.0;
+    f64 stage_project_ms = 0.0;
+    f64 stage_screen_cull_ms = 0.0;
     f64 stage_raster_ms = 0.0;
 #endif
 
@@ -1172,7 +1190,9 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
         .clip_x1 = clip_x1,
         .clip_y1 = clip_y1,
 #if BBR_ENABLE_STAGE_TIMING
-        .stage_near_clip_project_ms = &stage_near_clip_project_ms,
+        .stage_near_clip_ms = &stage_near_clip_ms,
+        .stage_project_ms = &stage_project_ms,
+        .stage_screen_cull_ms = &stage_screen_cull_ms,
         .stage_raster_ms = &stage_raster_ms,
 #endif
     };
@@ -1274,7 +1294,9 @@ BBR_Result bbr_draw_mesh_3d(BBR_Context *ctx, const BBR_DrawMesh3DDesc *draw) {
     }
 #if BBR_ENABLE_STAGE_TIMING
     ctx->stats.stage_transform_cull_ms += stage_transform_cull_ms;
-    ctx->stats.stage_near_clip_project_ms += stage_near_clip_project_ms;
+    ctx->stats.stage_near_clip_ms += stage_near_clip_ms;
+    ctx->stats.stage_project_ms += stage_project_ms;
+    ctx->stats.stage_screen_cull_ms += stage_screen_cull_ms;
     ctx->stats.stage_raster_ms += stage_raster_ms;
 #endif
     ctx->mesh_perspective_depth = false;

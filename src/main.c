@@ -1077,9 +1077,11 @@ int main(int argc, char **argv) {
                                      8,
                                      WINDOW_DEBUG_TEXT_Y(13),
                                      0x00c0ffc0u,
-                                     "Stage ms~ xform:%.1f clip:%.1f rast:%.1f (sampled)",
+                                     "Stage ms~ xform:%.1f near:%.1f proj:%.1f scrn:%.1f rast:%.1f",
                                      frame_stats.stage_transform_cull_ms,
-                                     frame_stats.stage_near_clip_project_ms,
+                                     frame_stats.stage_near_clip_ms,
+                                     frame_stats.stage_project_ms,
+                                     frame_stats.stage_screen_cull_ms,
                                      frame_stats.stage_raster_ms);
 #endif
             window_debug_text_printf(window, 8, WINDOW_DEBUG_TEXT_Y(14), 0x00a0ff80u, "Main pass time: %.3f ms", main_pass_time_avg_ms);
