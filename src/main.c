@@ -186,7 +186,8 @@ static bool project_world_to_debug_screen(const DebugCameraParams *cam,
                                           f32 world_y,
                                           f32 world_z,
                                           f32 *out_sx,
-                                          f32 *out_sy) {
+                                          f32 *out_sy,
+                                          f32 *out_cam_z) {
     const f32 cam_cy = cosf(cam->yaw);
     const f32 cam_sy = sinf(cam->yaw);
     const f32 cam_cp = cosf(cam->pitch);
@@ -214,7 +215,210 @@ static bool project_world_to_debug_screen(const DebugCameraParams *cam,
     const f32 inv_z = 1.0f / cz;
     *out_sx = half_w + cx * inv_z * cam->focal;
     *out_sy = half_h - cy * inv_z * cam->focal;
+    if (out_cam_z != NULL) {
+        *out_cam_z = cz;
+    }
     return true;
+}
+
+static void unproject_main_canvas_to_world(f32 px,
+                                           f32 py,
+                                           f32 depth01,
+                                           f32 cam_x,
+                                           f32 cam_y,
+                                           f32 cam_z,
+                                           f32 right_x,
+                                           f32 right_z,
+                                           f32 up_x,
+                                           f32 up_y,
+                                           f32 up_z,
+                                           f32 fwd_x,
+                                           f32 fwd_y,
+                                           f32 fwd_z,
+                                           f32 focal,
+                                           f32 half_w,
+                                           f32 half_h,
+                                           f32 near_plane,
+                                           f32 far_plane,
+                                           WorldPoint3 *out_world) {
+    const f32 z_cam = near_plane + depth01 * (far_plane - near_plane);
+    const f32 cam_vx = (px - half_w) / focal * z_cam;
+    const f32 cam_vy = (half_h - py) / focal * z_cam;
+    const f32 rel_x = cam_vx * right_x + cam_vy * up_x + z_cam * fwd_x;
+    const f32 rel_y = cam_vy * up_y + z_cam * fwd_y;
+    const f32 rel_z = cam_vx * right_z + cam_vy * up_z + z_cam * fwd_z;
+    out_world->x = cam_x + rel_x;
+    out_world->y = cam_y + rel_y;
+    out_world->z = cam_z + rel_z;
+}
+
+static void build_debug_view_from_main_pass(u32 *debug_color,
+                                            f32 *debug_depth,
+                                            s32 debug_width,
+                                            s32 debug_height,
+                                            const u32 *main_color,
+                                            const f32 *main_depth,
+                                            s32 main_width,
+                                            s32 main_height,
+                                            f32 cam_x,
+                                            f32 cam_y,
+                                            f32 cam_z,
+                                            f32 right_x,
+                                            f32 right_z,
+                                            f32 up_x,
+                                            f32 up_y,
+                                            f32 up_z,
+                                            f32 fwd_x,
+                                            f32 fwd_y,
+                                            f32 fwd_z,
+                                            f32 main_focal,
+                                            f32 main_near,
+                                            f32 main_far,
+                                            f32 tan_half_x,
+                                            f32 tan_half_y) {
+    const f32 debug_half_h = (f32)debug_height * 0.5f;
+    const DebugCameraParams dbg_cam = {
+        .x = cam_x,
+        .y = cam_y + 16.0f,
+        .z = cam_z,
+        .yaw = 0.0f,
+        .pitch = -1.45f,
+        .focal = debug_half_h * 1.1f,
+        .near_plane = 0.1f,
+        .far_plane = 300.0f,
+        .target_width = debug_width,
+        .target_height = debug_height,
+    };
+    const f32 debug_depth_clear = dbg_cam.far_plane;
+
+    const size_t debug_pixel_count = (size_t)debug_width * (size_t)debug_height;
+    for (size_t i = 0u; i < debug_pixel_count; ++i) {
+        debug_color[i] = 0x00202024u;
+        debug_depth[i] = debug_depth_clear;
+    }
+
+    const f32 main_half_w = (f32)main_width * 0.5f;
+    const f32 main_half_h = (f32)main_height * 0.5f;
+    const s32 sample_stride = 2;
+
+    for (s32 py = 0; py < main_height; py += sample_stride) {
+        for (s32 px = 0; px < main_width; px += sample_stride) {
+            const size_t main_idx = (size_t)py * (size_t)main_width + (size_t)px;
+            const f32 depth01 = main_depth[main_idx];
+            if (!(depth01 < 1.0f)) {
+                continue;
+            }
+
+            WorldPoint3 world;
+            unproject_main_canvas_to_world((f32)px + 0.5f,
+                                         (f32)py + 0.5f,
+                                         depth01,
+                                         cam_x,
+                                         cam_y,
+                                         cam_z,
+                                         right_x,
+                                         right_z,
+                                         up_x,
+                                         up_y,
+                                         up_z,
+                                         fwd_x,
+                                         fwd_y,
+                                         fwd_z,
+                                         main_focal,
+                                         main_half_w,
+                                         main_half_h,
+                                         main_near,
+                                         main_far,
+                                         &world);
+
+            f32 sx = 0.0f;
+            f32 sy = 0.0f;
+            f32 dbg_z = 0.0f;
+            if (!project_world_to_debug_screen(&dbg_cam, world.x, world.y, world.z, &sx, &sy, &dbg_z)) {
+                continue;
+            }
+
+            const s32 ix0 = (s32)lroundf(sx);
+            const s32 iy0 = (s32)lroundf(sy);
+            const u32 sample_color = main_color[main_idx];
+            for (s32 dy = 0; dy < sample_stride; ++dy) {
+                const s32 iy = iy0 + dy;
+                if (iy < 0 || iy >= debug_height) {
+                    continue;
+                }
+                for (s32 dx = 0; dx < sample_stride; ++dx) {
+                    const s32 ix = ix0 + dx;
+                    if (ix < 0 || ix >= debug_width) {
+                        continue;
+                    }
+                    const size_t dbg_idx = (size_t)iy * (size_t)debug_width + (size_t)ix;
+                    if (dbg_z < debug_depth[dbg_idx]) {
+                        debug_depth[dbg_idx] = dbg_z;
+                        debug_color[dbg_idx] = sample_color;
+                    }
+                }
+            }
+        }
+    }
+
+    const f32 near_half_x = main_near * tan_half_x;
+    const f32 near_half_y = main_near * tan_half_y;
+    const f32 far_half_x = main_far * tan_half_x;
+    const f32 far_half_y = main_far * tan_half_y;
+    const WorldPoint3 ncenter = { cam_x + fwd_x * main_near, cam_y + fwd_y * main_near, cam_z + fwd_z * main_near };
+    const WorldPoint3 fcenter = { cam_x + fwd_x * main_far, cam_y + fwd_y * main_far, cam_z + fwd_z * main_far };
+    WorldPoint3 fc[8];
+    fc[0].x = ncenter.x - right_x * near_half_x - up_x * near_half_y;
+    fc[0].y = ncenter.y - up_y * near_half_y;
+    fc[0].z = ncenter.z - right_z * near_half_x - up_z * near_half_y;
+    fc[1].x = ncenter.x + right_x * near_half_x - up_x * near_half_y;
+    fc[1].y = ncenter.y - up_y * near_half_y;
+    fc[1].z = ncenter.z + right_z * near_half_x - up_z * near_half_y;
+    fc[2].x = ncenter.x + right_x * near_half_x + up_x * near_half_y;
+    fc[2].y = ncenter.y + up_y * near_half_y;
+    fc[2].z = ncenter.z + right_z * near_half_x + up_z * near_half_y;
+    fc[3].x = ncenter.x - right_x * near_half_x + up_x * near_half_y;
+    fc[3].y = ncenter.y + up_y * near_half_y;
+    fc[3].z = ncenter.z - right_z * near_half_x + up_z * near_half_y;
+    fc[4].x = fcenter.x - right_x * far_half_x - up_x * far_half_y;
+    fc[4].y = fcenter.y - up_y * far_half_y;
+    fc[4].z = fcenter.z - right_z * far_half_x - up_z * far_half_y;
+    fc[5].x = fcenter.x + right_x * far_half_x - up_x * far_half_y;
+    fc[5].y = fcenter.y - up_y * far_half_y;
+    fc[5].z = fcenter.z + right_z * far_half_x - up_z * far_half_y;
+    fc[6].x = fcenter.x + right_x * far_half_x + up_x * far_half_y;
+    fc[6].y = fcenter.y + up_y * far_half_y;
+    fc[6].z = fcenter.z + right_z * far_half_x + up_z * far_half_y;
+    fc[7].x = fcenter.x - right_x * far_half_x + up_x * far_half_y;
+    fc[7].y = fcenter.y + up_y * far_half_y;
+    fc[7].z = fcenter.z - right_z * far_half_x + up_z * far_half_y;
+    const s32 edges[12][2] = {
+        {0, 1}, {1, 2}, {2, 3}, {3, 0},
+        {4, 5}, {5, 6}, {6, 7}, {7, 4},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7},
+    };
+    for (u32 ei = 0u; ei < 12u; ++ei) {
+        const WorldPoint3 a = fc[edges[ei][0]];
+        const WorldPoint3 b = fc[edges[ei][1]];
+        f32 sx0 = 0.0f;
+        f32 sy0 = 0.0f;
+        f32 sx1 = 0.0f;
+        f32 sy1 = 0.0f;
+        if (!project_world_to_debug_screen(&dbg_cam, a.x, a.y, a.z, &sx0, &sy0, NULL)) {
+            continue;
+        }
+        if (!project_world_to_debug_screen(&dbg_cam, b.x, b.y, b.z, &sx1, &sy1, NULL)) {
+            continue;
+        }
+        draw_line_bgra8_clipped(debug_color,
+                                debug_width,
+                                debug_height,
+                                (s32)lroundf(sx0),
+                                (s32)lroundf(sy0),
+                                (s32)lroundf(sx1),
+                                (s32)lroundf(sy1),
+                                0xff00ffffu);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -883,183 +1087,43 @@ int main(int argc, char **argv) {
                 }
 
                 {
-                    BBR_FrameTarget debug_target = {
-                        .color = {
-                            .pixels = (u8 *)debug_color,
-                            .width = debug_width,
-                            .height = debug_height,
-                            .pitch_bytes = (s32)((size_t)debug_width * sizeof(u32)),
-                            .format = BBR_FORMAT_BGRA8_UNORM,
-                        },
-                        .depth = {
-                            .pixels = debug_depth,
-                            .width = debug_width,
-                            .height = debug_height,
-                            .pitch_bytes = (s32)((size_t)debug_width * sizeof(f32)),
-                            .format = BBR_FORMAT_D32F,
-                        },
-                    };
-                    if (bbr_begin_frame(raster, &debug_target) == BBR_OK) {
-                        const BBR_Viewport debug_viewport = {
-                            .x = 0.0f,
-                            .y = 0.0f,
-                            .width = (f32)debug_width,
-                            .height = (f32)debug_height,
-                            .min_depth = 0.0f,
-                            .max_depth = 1.0f,
-                        };
-                        const BBR_ScissorRect debug_scissor = {
-                            .x = 0,
-                            .y = 0,
-                            .width = debug_width,
-                            .height = debug_height,
-                        };
-                        const f32 debug_half_h = (f32)debug_height * 0.5f;
-                        const f32 debug_focal = debug_half_h * 1.1f;
-                        BBR_DrawMesh3DDesc draw_debug = {
-                            .vertices = use_external_model ? external_mesh.vertices : k_cube_vertices,
-                            .vertex_count = use_external_model ? external_mesh.vertex_count : BBR_ARRAY_COUNT(k_cube_vertices),
-                            .indices = (const void *)active_indices_u32,
-                            .index_count = active_index_count,
-                            .index_type = BBR_INDEX_U32,
-                            .camera = {
-                                .x = cam_x,
-                                .y = cam_y + 16.0f,
-                                .z = cam_z,
-                                .yaw = 0.0f,
-                                .pitch = -1.45f,
-                                .near_plane = 0.1f,
-                                .far_plane = 300.0f,
-                                .focal_length = debug_focal,
-                            },
-                            .model = {
-                                .translation_x = 0.0f,
-                                .translation_y = 0.0f,
-                                .translation_z = 0.0f,
-                                .scale = 10.0f,
-                                .yaw = 0.0f,
-                                .pitch = 0.0f,
-                            },
-                            .target_width = debug_width,
-                            .target_height = debug_height,
-                        };
-                        const f32 spacing = 1.0f;
-                        const f32 half_cols = ((f32)grid_cols - 1.0f) * 0.5f;
-                        const f32 half_rows = ((f32)grid_rows - 1.0f) * 0.5f;
+                    const f32 main_tan_half_x = ((f32)canvas_width * 0.5f) / focal;
+                    const f32 main_tan_half_y = ((f32)canvas_height * 0.5f) / focal;
+                    build_debug_view_from_main_pass(debug_color,
+                                                    debug_depth,
+                                                    debug_width,
+                                                    debug_height,
+                                                    canvas_color,
+                                                    canvas_depth,
+                                                    canvas_width,
+                                                    canvas_height,
+                                                    cam_x,
+                                                    cam_y,
+                                                    cam_z,
+                                                    right_x,
+                                                    right_z,
+                                                    up_x,
+                                                    up_y,
+                                                    up_z,
+                                                    fwd_x,
+                                                    fwd_y,
+                                                    fwd_z,
+                                                    focal,
+                                                    draw_cube.camera.near_plane,
+                                                    draw_cube.camera.far_plane,
+                                                    main_tan_half_x,
+                                                    main_tan_half_y);
 
-                        (void)bbr_set_viewport(raster, &debug_viewport);
-                        (void)bbr_set_scissor(raster, &debug_scissor);
-                        (void)bbr_clear_color(raster, 0x00202024u);
-                        (void)bbr_clear_depth(raster, 1.0f);
-                        if (tonnel_mesh_loaded) {
-                            BBR_DrawMesh3DDesc draw_tonnel = draw_debug;
-                            draw_tonnel.vertices = tonnel_mesh.vertices;
-                            draw_tonnel.vertex_count = tonnel_mesh.vertex_count;
-                            draw_tonnel.indices = (const void *)tonnel_mesh.indices;
-                            draw_tonnel.index_count = tonnel_mesh.index_count;
-                            draw_tonnel.index_type = BBR_INDEX_U32;
-                            draw_tonnel.model.translation_x = -tonnel_bounds.center_x;
-                            draw_tonnel.model.translation_y = -tonnel_bounds.center_y;
-                            draw_tonnel.model.translation_z = -tonnel_bounds.center_z;
-                            draw_tonnel.model.scale = 1.0f;
-                            draw_tonnel.model.yaw = 0.0f;
-                            draw_tonnel.model.pitch = 0.0f;
-                            (void)bbr_draw_mesh_3d(raster, &draw_tonnel);
-                        }
-                        for (s32 row = 0; row < grid_rows; ++row) {
-                            for (s32 col = 0; col < grid_cols; ++col) {
-                                BBR_DrawMesh3DDesc draw_instance = draw_debug;
-                                draw_instance.model.translation_x = ((f32)col - half_cols) * spacing;
-                                draw_instance.model.translation_y = 0.0f;
-                                draw_instance.model.translation_z = (half_rows - (f32)row) * spacing;
-                                (void)bbr_draw_mesh_3d(raster, &draw_instance);
-                            }
-                        }
-                        bbr_end_frame(raster);
-
-                        {
-                            const DebugCameraParams dbg_cam = {
-                                .x = draw_debug.camera.x,
-                                .y = draw_debug.camera.y,
-                                .z = draw_debug.camera.z,
-                                .yaw = draw_debug.camera.yaw,
-                                .pitch = draw_debug.camera.pitch,
-                                .focal = draw_debug.camera.focal_length,
-                                .near_plane = draw_debug.camera.near_plane,
-                                .far_plane = draw_debug.camera.far_plane,
-                                .target_width = debug_width,
-                                .target_height = debug_height,
-                            };
-                            const f32 main_near = 0.1f;
-                            const f32 main_far = 200.0f;
-                            const f32 tan_half_x = ((f32)canvas_width * 0.5f) / focal;
-                            const f32 tan_half_y = ((f32)canvas_height * 0.5f) / focal;
-                            const f32 near_half_x = main_near * tan_half_x;
-                            const f32 near_half_y = main_near * tan_half_y;
-                            const f32 far_half_x = main_far * tan_half_x;
-                            const f32 far_half_y = main_far * tan_half_y;
-                            WorldPoint3 ncenter = { cam_x + fwd_x * main_near, cam_y + fwd_y * main_near, cam_z + fwd_z * main_near };
-                            WorldPoint3 fcenter = { cam_x + fwd_x * main_far, cam_y + fwd_y * main_far, cam_z + fwd_z * main_far };
-                            WorldPoint3 fc[8];
-                            fc[0].x = ncenter.x - right_x * near_half_x - up_x * near_half_y;
-                            fc[0].y = ncenter.y - up_y * near_half_y;
-                            fc[0].z = ncenter.z - right_z * near_half_x - up_z * near_half_y;
-                            fc[1].x = ncenter.x + right_x * near_half_x - up_x * near_half_y;
-                            fc[1].y = ncenter.y - up_y * near_half_y;
-                            fc[1].z = ncenter.z + right_z * near_half_x - up_z * near_half_y;
-                            fc[2].x = ncenter.x + right_x * near_half_x + up_x * near_half_y;
-                            fc[2].y = ncenter.y + up_y * near_half_y;
-                            fc[2].z = ncenter.z + right_z * near_half_x + up_z * near_half_y;
-                            fc[3].x = ncenter.x - right_x * near_half_x + up_x * near_half_y;
-                            fc[3].y = ncenter.y + up_y * near_half_y;
-                            fc[3].z = ncenter.z - right_z * near_half_x + up_z * near_half_y;
-                            fc[4].x = fcenter.x - right_x * far_half_x - up_x * far_half_y;
-                            fc[4].y = fcenter.y - up_y * far_half_y;
-                            fc[4].z = fcenter.z - right_z * far_half_x - up_z * far_half_y;
-                            fc[5].x = fcenter.x + right_x * far_half_x - up_x * far_half_y;
-                            fc[5].y = fcenter.y - up_y * far_half_y;
-                            fc[5].z = fcenter.z + right_z * far_half_x - up_z * far_half_y;
-                            fc[6].x = fcenter.x + right_x * far_half_x + up_x * far_half_y;
-                            fc[6].y = fcenter.y + up_y * far_half_y;
-                            fc[6].z = fcenter.z + right_z * far_half_x + up_z * far_half_y;
-                            fc[7].x = fcenter.x - right_x * far_half_x + up_x * far_half_y;
-                            fc[7].y = fcenter.y + up_y * far_half_y;
-                            fc[7].z = fcenter.z - right_z * far_half_x + up_z * far_half_y;
-                            const s32 edges[12][2] = {
-                                {0, 1}, {1, 2}, {2, 3}, {3, 0},
-                                {4, 5}, {5, 6}, {6, 7}, {7, 4},
-                                {0, 4}, {1, 5}, {2, 6}, {3, 7},
-                            };
-                            for (u32 ei = 0u; ei < 12u; ++ei) {
-                                const WorldPoint3 a = fc[edges[ei][0]];
-                                const WorldPoint3 b = fc[edges[ei][1]];
-                                f32 sx0, sy0, sx1, sy1;
-                                if (!project_world_to_debug_screen(&dbg_cam, a.x, a.y, a.z, &sx0, &sy0)) continue;
-                                if (!project_world_to_debug_screen(&dbg_cam, b.x, b.y, b.z, &sx1, &sy1)) continue;
-                                draw_line_bgra8_clipped(debug_color,
-                                                        debug_width,
-                                                        debug_height,
-                                                        (s32)lroundf(sx0),
-                                                        (s32)lroundf(sy0),
-                                                        (s32)lroundf(sx1),
-                                                        (s32)lroundf(sy1),
-                                                        0xff00ffffu);
-                            }
-                        }
-
-                        {
-                            const s32 inset_x = canvas_width * 2 / 3;
-                            const s32 inset_y = 0;
-                            const s32 inset_w = canvas_width - inset_x;
-                            const s32 inset_h = canvas_height / 3;
-                            const s32 copy_w = (debug_width < inset_w) ? debug_width : inset_w;
-                            const s32 copy_h = (debug_height < inset_h) ? debug_height : inset_h;
-                            for (s32 y = 0; y < copy_h; ++y) {
-                                u32 *dst = canvas_color + (size_t)(inset_y + y) * (size_t)canvas_width + (size_t)inset_x;
-                                const u32 *src = debug_color + (size_t)y * (size_t)debug_width;
-                                memcpy(dst, src, (size_t)copy_w * sizeof(u32));
-                            }
-                        }
+                    const s32 inset_x = canvas_width * 2 / 3;
+                    const s32 inset_y = 0;
+                    const s32 inset_w = canvas_width - inset_x;
+                    const s32 inset_h = canvas_height / 3;
+                    const s32 copy_w = (debug_width < inset_w) ? debug_width : inset_w;
+                    const s32 copy_h = (debug_height < inset_h) ? debug_height : inset_h;
+                    for (s32 y = 0; y < copy_h; ++y) {
+                        u32 *dst = canvas_color + (size_t)(inset_y + y) * (size_t)canvas_width + (size_t)inset_x;
+                        const u32 *src = debug_color + (size_t)y * (size_t)debug_width;
+                        memcpy(dst, src, (size_t)copy_w * sizeof(u32));
                     }
                 }
             }
